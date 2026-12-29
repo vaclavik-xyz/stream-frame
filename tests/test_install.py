@@ -3,6 +3,7 @@
 `scripts/package.sh` first, then `PACKAGE=dist/<archive>.tar.gz pytest tests/test_install.py`. systemctl and
 loginctl are stand-ins that write down what they were asked.
 """
+import hashlib
 import json
 import os
 import re
@@ -15,7 +16,7 @@ import pytest
 PACKAGE = os.environ.get("PACKAGE", "")
 pytestmark = pytest.mark.skipif(not PACKAGE, reason="set PACKAGE to an archive from scripts/package.sh")
 TOOLS = ("bash sh env python3 install sed grep head cut mkdir mktemp rm cat uname id dirname awk hostname chmod "
-         "readlink basename tr").split()
+         "readlink basename tr sha256sum tar gzip cp").split()
 
 
 @pytest.fixture()
@@ -36,8 +37,9 @@ def machine(tmp_path):
         tar.extractall(tmp_path, filter="data")
     root = next(p for p in tmp_path.iterdir() if p.name.startswith("stream-frame-"))
 
-    def install(*args):
-        return subprocess.run(["bash", str(root / "scripts" / "install.sh"), "--no-mediamtx", *args],
+    def install(*args, mediamtx=False):
+        flags = [] if mediamtx else ["--no-mediamtx"]
+        return subprocess.run(["bash", str(root / "scripts" / "install.sh"), *flags, *args],
                               env={"PATH": str(bin_dir), "HOME": str(home)}, capture_output=True, text=True)
     return install, home, root, tmp_path / "calls"
 
@@ -78,3 +80,40 @@ def test_a_package_for_another_processor_is_refused(machine):
     (root / "PREBUILT").write_text(re.sub(r"arch=\S+", "arch=riscv64", text))
     done = install()
     assert done.returncode != 0 and "riscv64" in done.stderr and not (home / "stream-frame").exists()
+
+
+def offer_mediamtx(tmp_path, root, right=True):
+    """A curl that hands out our own archive, and an installer that expects it (or something else)."""
+    binary = tmp_path / "mediamtx"
+    binary.write_text("#!/bin/sh\necho v1.21.3\n")
+    binary.chmod(0o755)
+    archive = tmp_path / "offer.tgz"
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(binary, "mediamtx")
+    curl = tmp_path / "bin" / "curl"
+    curl.write_text(f'#!/bin/sh\necho "curl $*" >> "{tmp_path}/calls"\nwhile [ "$1" != -o ]; do shift; done\ncp "{archive}" "$2"\n')
+    if right:
+        script = root / "scripts" / "install.sh"
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        script.write_text(re.sub(r"(\[(?:arm64|amd64)\]=)[0-9a-f]{64}", rf"\g<1>{digest}", script.read_text()))
+
+
+def test_mediamtx_is_one_checked_version(machine, tmp_path):
+    install, home, root, calls = machine
+    offer_mediamtx(tmp_path, root)
+    done = install(mediamtx=True)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (home / "stream-frame/bin/mediamtx").exists() and "enable mediamtx.service" in calls.read_text()
+    asked = [line for line in calls.read_text().splitlines() if line.startswith("curl")]
+    assert len(asked) == 1 and "/v1.21.3/" in asked[0] and "latest" not in asked[0]
+    assert install(mediamtx=True).returncode == 0
+    assert calls.read_text().count("curl ") == 1                  # an update does not download it again
+
+
+def test_an_altered_mediamtx_is_not_installed(machine, tmp_path):
+    install, home, root, calls = machine
+    offer_mediamtx(tmp_path, root, right=False)
+    done = install(mediamtx=True)
+    assert done.returncode == 0 and "not the file it should be" in done.stderr
+    assert not (home / "stream-frame/bin/mediamtx").exists()      # the rest still works, over HLS
+    assert "enable mediamtx.service" not in calls.read_text()

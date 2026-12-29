@@ -209,7 +209,7 @@ class Config:
     hls_time: int = 1
     hls_window: int = 16
     clip_window: float = 90.0          # seconds of history kept aside so a clip can reach back
-    idle: float = 120.0
+    idle: float = 30.0                 # seconds without a viewer; starting again takes about one
     audio: str = ""                    # "" = off, "auto" = default sink monitor, or a pulse source
     rtsp_url: str | None = "rtsp://127.0.0.1:8554/vr"
     mediamtx_api: str = "http://127.0.0.1:9997"
@@ -2078,7 +2078,7 @@ def build_config(argv=None) -> Config:
     ap.add_argument("--hls-window", type=int, default=16)
     ap.add_argument("--clip-window", type=float, default=float(_env("CLIP_WINDOW", 90) or 90),
                     help="seconds of recent stream kept aside for /api/clip; 0 turns it off")
-    ap.add_argument("--idle", type=float, default=float(_env("IDLE", 120)))
+    ap.add_argument("--idle", type=float, default=float(_env("IDLE", 30)))
     ap.add_argument("--audio", default=_env("AUDIO", ""),
                     help='system audio to mux in: "auto" (default sink monitor), a pulse source '
                          'name, a file, or "lavfi:<graph>" for a synthetic tone')

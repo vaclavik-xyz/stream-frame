@@ -44,6 +44,9 @@ Updating from 0.1.0: run the installer and restart SteamVR once.
 - The Steam Frame's video chip encodes (`bin/sfenc`): 0.27 CPU cores instead of 1.45. x264 takes over where
   it cannot. `--encoder x264` turns it off.
 - The player shows the real delay and the route, explains a fallback to HLS, and leaves HLS by itself.
+- Everything stops 30 s after the last viewer instead of two minutes. A unit file from 0.1.0 may still set
+  `STREAMFRAME_IDLE=120`; the installer replaces it.
+- The installer takes one tested version of MediaMTX and checks it, instead of whatever is newest.
 - HLS segments are 1 s long: 2-3 s behind instead of 6.
 - The WebRTC handshake moved to `http://<host>:8101/whep`; port 8889 is on loopback now. Remove an old
   `--webrtc-url` / `STREAMFRAME_WEBRTC` that points at the headset: it is only for MediaMTX elsewhere. **Media needs port

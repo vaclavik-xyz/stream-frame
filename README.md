@@ -47,7 +47,7 @@ The numbers come from `scripts/latency_bench.py`, which reads a clock out of the
 - **No app, no capture card, no driver patch.** One implicit Vulkan layer + one Python file — or, if you
   do not want to install anything, `--source v4l2:/dev/video99` reads SteamVR's own headset view instead.
 - **On demand.** Nothing is encoded while nobody watches; the first HTTP request starts ffmpeg,
-  120 s of silence stops it. Connecting over RTSP wakes it through `runOnDemand`.
+  30 s without a viewer stop it. Connecting over RTSP wakes it through `runOnDemand`.
 - **Supervised encoder.** an encoder dying is a 0.3 s freeze, not a dead stream: automatic restart,
   segment numbering preserved so players do not see a discontinuity.
 - **Flat picture for a TV.** The left eye's fish-eye image is unwarped to 16:9 (`mono-flat`), because a
@@ -169,7 +169,7 @@ curl -s http://<host>:8101/status | python3 -m json.tool
 --layout mono-flat|mono-round|stereo|mono-flat-right   what to send to the TV (default mono-flat)
 --vf "<ffmpeg filter>"                                bypass the presets entirely
 --bitrate 4M          --fps 60          --preset ultrafast
---hls-time 1          --hls-window 16   --idle 120   --encoder auto|x264
+--hls-time 1          --hls-window 16   --idle 30    --encoder auto|x264
 --rtsp-url rtsp://127.0.0.1:8554/vr    ('' = HLS only)
 --audio auto                                   mux system audio (AAC + Opus; default: off)
 --version                                      print the version and exit
