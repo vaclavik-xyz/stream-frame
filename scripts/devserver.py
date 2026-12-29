@@ -29,7 +29,7 @@ WEB = os.path.join(HERE, "..", "server", "web")
 PAGE = os.path.join(WEB, "index.html")
 
 # settings the daemon cannot change without restarting ffmpeg — mirrors server/settings.py
-RESTART_FIELDS = {"bitrate", "fps", "height", "layout", "threads", "nice", "adapt", "record", "record_time"}
+RESTART_FIELDS = {"bitrate", "fps", "fov", "height", "level", "steady", "layout", "threads", "nice", "adapt", "record", "record_time"}
 
 
 class DevServer(ThreadingHTTPServer):

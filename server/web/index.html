@@ -1133,6 +1133,14 @@
     if (s.height) panelBody.appendChild(choice("height", "lines — 1080 is sharper and wants 12 Mbit/s or more", lim.height.values, s.height));
     panelBody.appendChild(choice("layout", "layout", data.layouts, s.layout));
 
+    // these need the real lens, which only SteamVR can describe; without it they would do nothing
+    if (s.steady && status && status.lens) {
+      panelBody.appendChild(section("View"));
+      panelBody.appendChild(choice("steady", "calm picture — takes out the trembling of the head", lim.steady.values, s.steady));
+      panelBody.appendChild(toggle("level", "keep the horizon level", s.level));
+      panelBody.appendChild(choice("fov", "field of view, degrees", lim.fov.values, s.fov));
+    }
+
     panelBody.appendChild(section("Encoder"));
     panelBody.appendChild(slider("threads", "x264 threads", lim.threads.min, lim.threads.max,
       1, s.threads, (v) => (Number(v) === 0 ? "auto" : v)));

@@ -38,7 +38,7 @@ jobs:
           # skipped means the driver did not come up, and then this job has tested nothing
           grep -q " PASSED" layer.txt && ! grep -q " SKIPPED" layer.txt
       - name: build the hardware encoder helper
-        run: make sfenc && ! ./build/sfenc --probe   # no such chip here, and it has to say so
+        run: make sfpose steady-test && ./build/test_steady && make sfenc && ! ./build/sfenc --probe   # no such chip here, and it has to say so
       - name: layer exports what the loader looks for
         run: nm -D --defined-only build/libvrcap.so | grep -q cap_NegotiateLoaderLayerInterfaceVersion
 

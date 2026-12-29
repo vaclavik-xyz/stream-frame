@@ -1329,6 +1329,15 @@ def test_hw_cmd_carries_the_settings():
     assert after(cmd, "--layout") == "mono-round" and after(cmd, "--rtp") == "5004"
 
 
+def test_hw_cmd_looks_through_the_lens_only_when_it_is_known():
+    enc = encoder(vs.Config(steady="soft", fov=70, level=True))
+    assert "--pose" not in enc.hw_cmd("/x/sfenc", 0, None)
+    enc.lens = True
+    cmd = enc.hw_cmd("/x/sfenc", 0, None)
+    assert after(cmd, "--pose") == vs.POSE_PATH and after(cmd, "--fov") == "70"
+    assert after(cmd, "--steady") == "0.7" and after(cmd, "--level") == "1"
+
+
 def test_a_hardware_encoder_that_fails_hands_over_to_x264(ring_file, tmp_path, monkeypatch):
     path, _ = ring_file
     helper = fake_helper(tmp_path, "exit 1")

@@ -120,6 +120,21 @@ as ffmpeg's `v360`, and drives the encoder through V4L2 (`h264_v4l2m2m` in ffmpe
 driver). From picking a frame up to its last packet: about 5 ms. If it exits with an error within ten
 seconds, the daemon uses x264 until it is restarted.
 
+**The calm picture.** The table above treats the panel as an ideal fisheye that looks straight ahead. It is
+not: on a Steam Frame each panel is turned by some 11 degrees and points 5 degrees down and outwards. So on
+the video chip the flat view is worked out anew for every frame, in `native/steady.h`:
+
+- `bin/sfpose` is a background client of SteamVR. It writes the head's orientation, 500 times a second and
+  as predicted for the moment a frame lights up, and what the lens does (`ComputeDistortion`) to
+  `/dev/shm/streamframe_pose`. It runs only while the flat view is encoded.
+- How the panels are mounted comes from the factory calibration in `/persist/device_config.json`
+  (`server/headpose.py`), because OpenVR reports them as straight. No calibration, no OpenVR library or an
+  unknown interface: the table is used as before.
+- A soft spring follows the head, stiffer the further it is behind, and never leaves what the lens shows.
+
+SteamVR's clients share locks with its server, and one that is killed while it holds one can take SteamVR
+down. That is why this is a program of its own and why it is only ever asked to stop, never killed.
+
 Everything runs at `nice 10`, so a game wins every race for the CPU. 
 **Bitrate.** `server/quality.py` decides how much of the wanted bitrate is used. Players report losses,
 freezes and queueing every second; the weakest live viewer decides, because there is one encode for

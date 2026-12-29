@@ -52,6 +52,13 @@ def test_booleans_accept_the_strings_a_panel_sends():
         prefs.validate({"adapt": "maybe"})
 
 
+def test_the_view_settings_take_only_what_the_lens_can_show():
+    assert prefs.validate({"fov": 70, "steady": "off", "level": False}) == {"fov": 70, "steady": "off", "level": False}
+    for bad in ({"fov": 90}, {"fov": True}, {"steady": "very"}, {"steady": 0.35}, {"level": "maybe"}):
+        with pytest.raises(ValueError):
+            prefs.validate(bad)
+
+
 def test_layout_must_be_one_the_encoder_knows():
     assert prefs.validate({"layout": "stereo"})["layout"] == "stereo"
     with pytest.raises(ValueError, match="layout has to be one of"):
