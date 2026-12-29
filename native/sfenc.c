@@ -776,7 +776,6 @@ int main(int argc, char **argv) {
     Ring ring = {.path = "/dev/shm/streamframe_frames"};
     const char *layout = "mono-flat", *device = "", *stats = "", *pose = "", *tell = "";
     double fov = 80, steady = .35, pose_offset = .015;   // presented -> lit, on a Steam Frame at 80 Hz
-   
     int level = 1;
     int fps = 60, bitrate = 10000000, port = 0, probe = 0, width = 1280, height = 720;
     double epoch = 0;
