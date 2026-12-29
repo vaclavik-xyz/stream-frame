@@ -48,6 +48,7 @@ from urllib.parse import parse_qs, urlparse
 import clip as clips
 import hotspot
 import network
+import quality
 import rtsp_push
 import settings as prefs
 from gaze import EyeSource, GazeRecorder
@@ -461,6 +462,9 @@ class Encoder:
         self._hw_path: str | None = None      # None = not looked for yet, "" = there is none
         self._hw_failed = False
         self._encoder_name = ""
+        self.quality = quality.Quality()
+        self.live_bitrate = 0                 # what the running encoder was told, bits per second
+        self._restarted_at = 0.0
         self._over = threading.Event()        # set while no session is running
         self._over.set()
         self.frames = 0            # frames pushed since daemon start
@@ -557,12 +561,13 @@ class Encoder:
         cmd += ["-vf", vf, "-fps_mode", "passthrough"]
         if cfg.threads:
             cmd += ["-threads", str(cfg.threads)]
+        rate = self.live_bitrate = self.target_bitrate()
         cmd += ["-c:v", "libx264", "-preset", cfg.preset, "-tune", "zerolatency",
-                "-maxrate", cfg.bitrate, "-bufsize", str(mem_suffix(cfg.bitrate) * 2),
+                "-maxrate", str(rate), "-bufsize", str(rate * 2),
                 # keyframes by the clock, not by count: while the picture stands still only ten frames
                 # a second arrive, and segments and new viewers would wait three seconds for one
                 "-force_key_frames", "expr:gte(t,n_forced*0.5)", "-g", str(cfg.fps * 4),
-                "-b:v", cfg.bitrate, "-pix_fmt", "yuv420p"]
+                "-b:v", str(rate), "-pix_fmt", "yuv420p"]
         copy = "f=mpegts:mpegts_copyts=1:flush_packets=1"
         if rtp_port is None:
             return cmd + ["-f", "tee", "-map", "0:v", f"[{copy}]pipe:1"]
@@ -574,6 +579,31 @@ class Encoder:
                       "-f", "tee", "-map", "0:v",
                       f"[f=rtp:use_fifo=0:onfail=ignore:payload_type={rtsp_push.VIDEO_PT}]"
                       f"rtp://127.0.0.1:{rtp_port}?pkt_size=1200|[{copy}:onfail=ignore]pipe:1"]
+
+    # -- bitrate ------------------------------------------------------------
+    def target_bitrate(self) -> int:
+        wanted = mem_suffix(self.cfg.bitrate)
+        return self.quality.bitrate(wanted) if self.cfg.adapt else wanted
+
+    def follow_quality(self) -> None:
+        """Bring the running encoder to the bitrate the connections can take."""
+        target = self.target_bitrate()
+        if not self.live_bitrate or not self.alive() or abs(target - self.live_bitrate) < 0.03 * self.live_bitrate:
+            return
+        if self._encoder_name == "hardware":
+            proc = self._proc
+            try:
+                if proc is not None and proc.stdin is not None:
+                    os.write(proc.stdin.fileno(), f"bitrate {target}\n".encode())
+                    self.live_bitrate = target
+            except (OSError, ValueError):
+                pass                                  # it is on its way out; the next one starts right
+        elif (time.monotonic() - self._restarted_at > (2.5 if target < self.live_bitrate else 10)
+              and not 0.75 < target / self.live_bitrate < 1.33):
+            # x264 cannot change its mind while running; a restart is a 0.3 s freeze, so only for a real change
+            self._restarted_at = time.monotonic()
+            log(f"bitrate {fmt_size(self.live_bitrate)} -> {fmt_size(target)} ({self.quality.reason or 'recovered'})")
+            self.restart()
 
     def hw_binary(self) -> str | None:
         """Path of the hardware encoder helper when it can carry this configuration, else None."""
@@ -587,8 +617,9 @@ class Encoder:
 
     def hw_cmd(self, binary: str, epoch: float, rtp_port: int | None) -> list[str]:
         cfg = self.cfg
+        self.live_bitrate = self.target_bitrate()
         return [binary, "--shm", cfg.shm, "--layout", cfg.layout, "--fps", str(cfg.fps),
-                "--bitrate", str(mem_suffix(cfg.bitrate)), "--rtp", str(rtp_port or 0),
+                "--bitrate", str(self.live_bitrate), "--rtp", str(rtp_port or 0),
                 "--epoch", f"{epoch:.6f}", "--stats", self._progress_path()]
 
     def mux_cmd(self, start_no: int, epoch: float, audio: str | None = None,
@@ -799,10 +830,13 @@ class Encoder:
             if self._sound_is_due():
                 break
             tick()
+            self.follow_quality()
             time.sleep(0.1)
         asked = proc.poll() is None
         if asked:
             proc.terminate()
+        if proc.stdin is not None:
+            proc.stdin.close()
         try:
             rc = proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -844,7 +878,7 @@ class Encoder:
             mux = subprocess.Popen(self._nice(mux_cmd, cfg.nice), stdin=subprocess.PIPE, stderr=fferr)
             proc = subprocess.Popen(
                 self._nice(video_cmd, cfg.nice), stderr=fferr, stdout=mux.stdin,
-                stdin=subprocess.DEVNULL if hw or cfg.v4l2_device() else subprocess.PIPE)
+                stdin=subprocess.DEVNULL if cfg.v4l2_device() else subprocess.PIPE)
             mux.stdin.close()                 # the encoder owns it now; ours would hide its end
             with self._lock:
                 self._proc, self._mux = proc, mux
@@ -1024,6 +1058,8 @@ class Encoder:
             "readers": self.readers(),
             "encode_ms": self.encode_ms() if self.alive() else None,
             "encoder_name": self._encoder_name,
+            "bitrate_now": fmt_size(self.live_bitrate) if self.alive() and self.live_bitrate else "",
+            "quality_note": self.quality.reason if self.cfg.adapt else "",
             "publishing": bool(self._push and self._push.connected),
             "sound": self._sound,
             "hls_time": self.cfg.hls_time,
@@ -1464,7 +1500,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         global LAST_REQUEST
         url = urlparse(self.path)
         query = parse_qs(url.query)
-        if url.path not in ("/api/settings", "/api/clip", "/whep"):
+        if url.path not in ("/api/settings", "/api/clip", "/api/quality", "/whep"):
             self._json({"error": "not found"}, 404)
             return
         if not self._authorized(query):
@@ -1487,6 +1523,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             else:
                 self._json({"error": str(exc)}, 400)
                 return
+        if url.path == "/api/quality":
+            LAST_REQUEST = time.time()
+            if self.enc.uptime() < 5:
+                payload.pop("freezes", None)          # that was our own restart, not the connection
+            viewer = f"{self.client_address[0]} {str(payload.get('id', ''))[:16]}"
+            self.enc.quality.report(viewer, payload, getattr(self.enc, "live_bitrate", 0))
+            self._json({"ok": True})
+            return
         if url.path == "/api/clip":
             LAST_REQUEST = time.time()
             try:
@@ -1904,13 +1948,12 @@ def watchdog(cfg: Config, enc: Encoder, ring: FrameRing) -> None:
             starving = src > 0.9 * cfg.fps and got < 0.85 * cfg.fps
             slow = slow + 1 if starving else 0
             if slow >= 3 and downgrades < 2 and enc.uptime() > 20:
-                bitrate = max(1_500_000, int(mem_suffix(cfg.bitrate) * 0.7))
-                cfg.bitrate = fmt_size(bitrate)
                 downgrades += 1
                 slow = 0
-                log(f"encoder cannot keep up ({got:.0f} of {cfg.fps} fps); "
-                    f"lowering to {cfg.bitrate} and restarting")
-                enc.restart()
+                log(f"encoder cannot keep up ({got:.0f} of {cfg.fps} fps), lowering the bitrate")
+                enc.quality.too_slow()
+        if enc.alive() and enc._encoder_name == "x264":
+            enc.follow_quality()
         if ticks % 6 == 0:                     # every 30 s is plenty for a size cap
             rec_dir = cfg.record_dir()
             if rec_dir:
@@ -1922,6 +1965,7 @@ def watchdog(cfg: Config, enc: Encoder, ring: FrameRing) -> None:
                 continue
             if LAST_REQUEST and time.time() - LAST_REQUEST > cfg.idle and enc.readers() == 0:
                 log("idle, stopping encoder")
+                enc.quality.reset()
                 enc.stop(wait=4.0)          # returns once the child is reaped
                 clear_hls(cfg)              # a stale playlist pointing at deleted segments is worse
                 continue
@@ -1959,7 +2003,7 @@ def build_config(argv=None) -> Config:
     ap.add_argument("--nice", type=int, default=int(_env("NICE", 10)),
                     help="nice level for ffmpeg so a game keeps the CPU (0 = off)")
     ap.add_argument("--adapt", action=argparse.BooleanOptionalAction, default=True,
-                    help="lower the bitrate once or twice when the encoder cannot keep up")
+                    help="lower the bitrate while a viewer's connection or the encoder cannot keep up")
     ap.add_argument("--record", default=_env("RECORD", ""),
                     help="mp4 recording dir: a path, 'auto' (~/streamframe-recordings) or '' for off")
     ap.add_argument("--record-time", type=int, default=300,

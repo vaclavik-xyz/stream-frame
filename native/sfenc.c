@@ -8,6 +8,9 @@
 //   out 1: RTP to 127.0.0.1:<port>   the live path, forwarded to MediaMTX by the daemon
 //   out 2: FLV on stdout             a copy for the muxer (HLS, recordings); dropped when it lags
 //
+// Commands arrive as lines on stdin: "bitrate <bits per second>". When stdin is a pipe and closes, the
+// daemon is gone and this program goes too.
+//
 // The ring is opened read-only and nothing is ever locked: whatever happens here, the compositor
 // cannot notice.
 #define _GNU_SOURCE
@@ -553,6 +556,28 @@ static void flv_frame(const Nal *nals, int count, uint32_t ms, int key) {
 
 // -------------------------------------------------------------------------------------- main
 
+// Returns 0 when whoever started us has gone away.
+static int read_commands(Codec *c) {
+    static char line[128];
+    static size_t have;
+    ssize_t n = read(STDIN_FILENO, line + have, sizeof line - 1 - have);
+    if (n == 0) return 0;
+    if (n < 0) return errno == EAGAIN || errno == EINTR;
+    have += (size_t)n;
+    line[have] = 0;
+    for (char *end; (end = strchr(line, '\n'));) {
+        int value;
+        if (sscanf(line, "bitrate %d", &value) == 1 && value >= 100000) {
+            set_ctrl(c->fd, V4L2_CID_MPEG_VIDEO_BITRATE, value, "bitrate");
+            set_ctrl(c->fd, V4L2_CID_MPEG_VIDEO_BITRATE_PEAK, value, "peak bitrate");
+        }
+        have -= (size_t)(end + 1 - line);
+        memmove(line, end + 1, have + 1);
+    }
+    if (have == sizeof line - 1) have = 0;                                  // a line that long is noise
+    return 1;
+}
+
 static void write_stats(const char *path, unsigned long frames, double fps, double encode, double convert) {
     char tmp[512];
     if (!path || !*path || snprintf(tmp, sizeof tmp, "%s.new", path) >= (int)sizeof tmp) return;
@@ -605,6 +630,10 @@ int main(int argc, char **argv) {
     if (epoch <= 0) epoch = now_wall();
     pthread_t flv;
     if (pthread_create(&flv, NULL, flv_writer, NULL)) die("no thread");
+
+    struct stat in;
+    int commands = !fstat(STDIN_FILENO, &in) && S_ISFIFO(in.st_mode);
+    if (commands) fcntl(STDIN_FILENO, F_SETFL, fcntl(STDIN_FILENO, F_GETFL) | O_NONBLOCK);
 
     uint64_t last = 0;
     double due = 0, last_write = 0, last_key = 0, t_stat = now_mono(), t_ring = t_stat, last_out = t_stat;
@@ -700,6 +729,7 @@ int main(int argc, char **argv) {
         }
         t = now_mono();
         if (in_flight && t - last_out > 3) { fprintf(stderr, "sfenc: the encoder stopped answering\n"); rc = 1; break; }
+        if (commands && !read_commands(&codec)) break;
         if (t - t_stat >= 1) {
             write_stats(stats, frames, (double)window / (t - t_stat), window ? sum_encode / (double)window * 1000 : 0,
                         window ? sum_convert / (double)window * 1000 : 0);

@@ -7,6 +7,12 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Changed
+- **The quality follows the connection.** Players report losses and freezes every second; the bitrate drops
+  to what gets through and climbs back when the signal does. On the video chip it changes while running. The
+  weakest live viewer decides, because there is one encode for everybody. `--no-adapt` or the switch in the
+  settings turns it off.
+- **"Watch on a phone"** in the toolbar (`p`) shows a QR code for the headset's Wi-Fi address, not only for
+  its hotspot.
 - Live video by default on every device, iPhones included, with sound at 53 ms from the headset to a laptop
   over Wi-Fi (241 ms and growing before). See [docs/latency.md](docs/latency.md).
 - The Steam Frame's video chip encodes (`bin/sfenc`): 0.27 CPU cores instead of 1.45. x264 takes over where

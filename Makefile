@@ -52,7 +52,7 @@ test:
 
 lint:
 	$(PY) -m ruff check server tests
-	$(PY) -m py_compile server/streamframe.py server/settings.py server/gaze.py server/hotspot.py server/clip.py server/network.py server/rtsp_push.py
+	$(PY) -m py_compile server/streamframe.py server/settings.py server/gaze.py server/hotspot.py server/clip.py server/network.py server/quality.py server/rtsp_push.py
 
 # ---------------------------------------------------------------- install
 install: install-layer install-units
@@ -73,6 +73,7 @@ install-units: $(if $(filter Linux,$(shell uname -s)),sfenc,)
 	install -m 644 server/hotspot.py $(PREFIX)/server/hotspot.py
 	install -m 644 server/clip.py $(PREFIX)/server/clip.py
 	install -m 644 server/network.py $(PREFIX)/server/network.py
+	install -m 644 server/quality.py $(PREFIX)/server/quality.py
 	install -m 644 server/rtsp_push.py $(PREFIX)/server/rtsp_push.py
 	install -m 644 server/vrstreamd.py $(PREFIX)/server/vrstreamd.py   # alias for existing units
 	install -m 644 server/web/index.html $(PREFIX)/server/web/index.html

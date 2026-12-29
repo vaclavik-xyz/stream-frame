@@ -244,6 +244,11 @@ def test_ring_missing_file():
 class FakeEncoder:
     def __init__(self):
         self.calls = 0
+        self.quality = vs.quality.Quality()
+        self.age = 60.0
+
+    def uptime(self):
+        return self.age
 
     def ensure(self):
         self.calls += 1
@@ -1099,6 +1104,43 @@ def test_sound_works_asks_the_real_ffmpeg():
     assert vs.sound_works(vs.Config(audio="lavfi:sine=frequency=440")) is True
     assert vs.sound_works(vs.Config(audio="lavfi:no_such_source")) is False
     assert vs.sound_works(vs.Config(audio="off")) is False
+
+
+# --------------------------------------------------------------- quality follows the connection
+
+
+def test_a_viewer_in_trouble_lowers_the_bitrate_for_the_next_encoder(server):
+    base, _, enc = server
+    code, _ = post(base + "/api/quality", {"id": "x", "loss": 0.3})
+    assert code == 200 and enc.quality.bitrate(10_000_000) < 7_000_000
+
+
+def test_our_own_restart_is_not_a_weak_connection(server):
+    base, _, enc = server
+    enc.age = 2.0
+    post(base + "/api/quality", {"id": "x", "freezes": 1})
+    assert enc.quality.bitrate(10_000_000) == 10_000_000
+    enc.age = 30.0
+    post(base + "/api/quality", {"id": "x", "freezes": 1})
+    assert enc.quality.bitrate(10_000_000) < 10_000_000
+
+
+def test_a_running_hardware_encoder_is_told_without_a_restart():
+    enc = encoder(vs.Config(bitrate="10M"))
+    proc = subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    enc._proc, enc._encoder_name, enc.live_bitrate = proc, "hardware", vs.mem_suffix("10M")
+    enc.follow_quality()                                   # nothing wrong, nothing said
+    enc.quality.report("a", {"loss": 0.5})
+    enc.follow_quality()
+    said, _ = proc.communicate(timeout=5)
+    enc._proc = None
+    assert re.fullmatch(rb"bitrate \d+\n", said) and int(said.split()[1]) == enc.live_bitrate < 7_200_000
+
+
+def test_adapt_off_means_off():
+    enc = encoder(vs.Config(bitrate="10M", adapt=False))
+    enc.quality.report("a", {"loss": 0.5})
+    assert enc.target_bitrate() == vs.mem_suffix("10M")
 
 
 # --------------------------------------------------------------- hardware encoder
