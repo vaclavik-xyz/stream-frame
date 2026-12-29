@@ -25,6 +25,11 @@ own uplink to the PC.
 
 ## Joining
 
+**Try the ordinary Wi-Fi first.** This access point is meant for the link to a PC: hidden, and on 6 GHz only.
+An iPhone 17 Pro Max with the right code answered "unable to join the network" (2026-12-30), and the headset
+logged no attempt from it, so the phone most likely never found the network. We only read the access point's
+settings; changing them is up to SteamOS.
+
 Open the player and press `p` (or the phone in the toolbar, or **Phone → show the code for a phone** in the
 settings), then choose **headset hotspot**. Two codes appear:
 

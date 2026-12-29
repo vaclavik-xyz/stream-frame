@@ -205,6 +205,7 @@
   #qrbox h3 { margin:0 0 2px; font-size:15px; font-weight:650; letter-spacing:-.01em; }
   #qrbox .step { margin:9px 0 6px; font-size:11.5px; color:#4a4f59; }
   #qrbox .step b { color:#0b0d10; font-weight:600; }
+  #qrbox .note { padding:8px 10px; border-radius:9px; background:#fdf0d5; color:#5c4410; line-height:1.4; }
   #qrbox .step b { word-break:break-word; }
   #qrbox [hidden] { display:none !important; }      /* the display rules around here would win otherwise */
   #qrbox .ways { display:flex; gap:4px; margin:10px 0 4px; padding:3px; border-radius:10px; background:#e2e4e9; }
@@ -322,6 +323,8 @@
       <button id="way-lan" role="tab">same Wi-Fi</button><button id="way-ap" role="tab">headset hotspot</button>
     </div>
     <p class="step" id="step-lan"></p>
+    <p class="step note" id="step-ap">SteamOS hides this network and sends it on 6 GHz only, and phones may fail to
+      join it. If yours does, use the same Wi-Fi as the headset instead.</p>
     <p class="step" id="step-wifi">1 · scan to join <b id="qr-ssid"></b></p>
     <img id="qr-wifi" alt="Wi-Fi joining code" hidden>
     <p class="step" id="step-url">2 · scan again to open the stream</p>
@@ -1090,6 +1093,7 @@
     const wifi = $("qr-wifi"), url = $("qr-url");
     const address = hotspot ? shareUrl("hotspot") || shareInfo.url : shareUrl("lan");
     $("step-lan").hidden = hotspot;
+    $("step-ap").hidden = !(hotspot && (shareInfo.hidden || shareInfo.band === "6 GHz"));
     $("step-lan").textContent = "";
     $("step-lan").append("The phone has to be on ");
     const net = document.createElement("b");
