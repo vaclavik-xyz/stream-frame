@@ -454,6 +454,7 @@ class Encoder:
         self._push: rtsp_push.Publisher | None = None
         self._mute_until = 0.0                # monotonic time to try a failed sound source again, 0 = none failed
         self._mute_for = 60.0
+        self._sound_back = False
         self._sound = False
         self._hw_path: str | None = None      # None = not looked for yet, "" = there is none
         self._hw_failed = False
@@ -749,8 +750,24 @@ class Encoder:
         return self._run_pipeline(0, 0, f"source={device}", self._watch_device)
 
     def _sound_is_due(self) -> bool:
-        """True once the pause after a failed sound source is over: start again, this time with it."""
-        return bool(self._mute_until and not self._sound and time.monotonic() >= self._mute_until)
+        """True once a sound source that had failed works again: worth starting over for.
+
+        The source is tried on the side first. Finding out by restarting would freeze the picture, and
+        cost every viewer the connection, each time the answer is still no.
+        """
+        if self._sound_back:
+            self._sound_back, self._mute_until = False, 0.0
+            return True
+        if not self._sound and self._mute_until and time.monotonic() >= self._mute_until:
+            self._mute_for = min(self._mute_for * 2, 900.0)
+            self._mute_until = time.monotonic() + self._mute_for
+
+            def probe() -> None:
+                if sound_works(self.cfg):
+                    log("audio: the sound source is back")
+                    self._sound_back = True
+            threading.Thread(target=probe, name="sound-probe", daemon=True).start()
+        return False
 
     def _watch_device(self, proc: subprocess.Popen) -> int:
         return self._watch(proc, lambda: None)
@@ -794,7 +811,9 @@ class Encoder:
         cfg = self.cfg
         start_no = self._segment_base()
         self._seq_no = start_no + cfg.hls_window + 2     # never reuse a number, even if files vanish
-        audio = resolve_audio(cfg) if time.monotonic() >= self._mute_until else None
+        audio = None if self._mute_until else resolve_audio(cfg)
+        if cfg.audio and not audio and not self._mute_until:
+            self._mute_until = time.monotonic() + self._mute_for       # no sink yet: keep looking for one
         opus = bool(audio) and bool(cfg.rtsp_url) and libopus_available()
         epoch = time.time()
         push = mux = None
@@ -836,9 +855,8 @@ class Encoder:
                     # a sound device that went away must cost the sound, not the picture
                     log(f"audio: the sound source failed, next try in {self._mute_for:.0f} s")
                     self._mute_until = time.monotonic() + self._mute_for
-                    self._mute_for = min(self._mute_for * 2, 900.0)      # each try costs a short freeze
-                elif audio:
-                    self._mute_until, self._mute_for = 0.0, 60.0
+                elif audio and time.monotonic() - began >= 10:
+                    self._mute_for = 60.0
                 self._finish_mux(mux)
             with self._lock:
                 self._proc = self._mux = None
@@ -1780,6 +1798,19 @@ def resolve_audio(cfg: Config) -> str | None:
 def wall_clock_filter(epoch: float) -> str:
     """Stamp each frame with the time it arrived, counted from `epoch`."""
     return f"settb=1/90000,setpts=(RTCTIME-{int(epoch * 1e6)})/(TB*1000000)"
+
+
+def sound_works(cfg: Config) -> bool:
+    """Record a fifth of a second and throw it away."""
+    source = resolve_audio(cfg)
+    if not source:
+        return False
+    try:
+        return subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+                               *audio_input_args(source), "-t", "0.2", "-f", "null", "-"],
+                              capture_output=True, timeout=5).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def audio_input_args(audio: str, epoch: float | None = None) -> list[str]:

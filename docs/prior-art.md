@@ -88,9 +88,9 @@ from Stream Frame: any player, no client, seconds of buffer allowed, and a pictu
 
 ## Where Stream Frame sits
 
-- **Not** an interactive VR streaming stack like ALVR/WiVRn: RTSP/WebRTC lands at roughly about 55 ms here,
-  an order of magnitude above a panel-synchronised client. It is for watching, recording and sharing,
-  not for playing.
+- **Not** an interactive VR streaming stack like ALVR/WiVRn: live video is about 55 ms from the
+  capture ring to a browser, but nothing travels the other way and no head pose is predicted. It is for
+  watching, recording and sharing, not for playing.
 - **Not** an app: no viewer to install, no SSH in the path, no vendor account. One URL, any player.
 - **Wider** than the apps above in two ways: full per-eye resolution through the Vulkan layer (1440 px
   per eye instead of the 960×1080 half of `/dev/video99`), and 60 fps with audio.

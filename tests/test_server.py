@@ -1031,12 +1031,16 @@ def test_the_publisher_outlives_the_encoder(monkeypatch):
     assert made[-1].closed and enc._push is None
 
 
-def test_a_failed_sound_source_is_tried_again(ring_file, tmp_path, monkeypatch):
+@pytest.mark.parametrize("sink_is_gone", [False, True])
+def test_a_failed_sound_source_comes_back_by_itself(ring_file, tmp_path, monkeypatch, sink_is_gone):
+    """While it is broken the picture must not notice; "auto" may not even find a sink to ask for."""
     path, _ = ring_file
-    cfg = vs.Config(rtsp_url="", hls_dir=str(tmp_path / "hls"), nice=0, encoder="x264", audio="spk.monitor")
+    cfg = vs.Config(rtsp_url="", hls_dir=str(tmp_path / "hls"), nice=0, encoder="x264", audio="auto")
     enc = vs.Encoder(cfg, vs.FrameRing(str(path)))
-    enc._mute_for = 1.5
+    enc._mute_for = 0.3
     broken = [True]
+    monkeypatch.setattr(vs, "resolve_audio", lambda c: None if broken[0] and sink_is_gone else "spk.monitor")
+    monkeypatch.setattr(vs, "sound_works", lambda c: not broken[0])
     monkeypatch.setattr(enc, "video_cmd", lambda *a: [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"])
     monkeypatch.setattr(enc, "mux_cmd", lambda start, epoch, audio=None, *a: [
         sys.executable, "-c", "raise SystemExit(1)" if audio and broken[0] else "import time; time.sleep(60)"])
@@ -1049,11 +1053,14 @@ def test_a_failed_sound_source_is_tried_again(ring_file, tmp_path, monkeypatch):
         return False
 
     enc.ensure()
-    silent = until(lambda: enc.alive() and enc._mute_until and not enc._sound)
-    broken[0] = False                         # the device is back; nobody touches the stream
+    silent = until(lambda: enc.alive() and enc._mute_until and not enc._sound and enc.frames > 1)
+    sessions, frames = enc.sessions, enc.frames
+    time.sleep(1.5)                           # several tries while it is still broken
+    undisturbed = enc.sessions == sessions and enc.frames > frames
+    broken[0] = False
     loud = until(lambda: enc.alive() and enc._sound)
     enc.shutdown()
-    assert silent and loud
+    assert silent and undisturbed and loud
 
 
 # --------------------------------------------------------------- hardware encoder
