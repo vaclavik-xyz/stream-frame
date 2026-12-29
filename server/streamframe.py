@@ -442,6 +442,8 @@ class Encoder:
     and would wedge the very watchdog that is supposed to recover us.
     """
 
+    LINGER = 3.0            # seconds a stopped encoder waits for a restart before it lets the viewers go
+
     def __init__(self, cfg: Config, ring: FrameRing):
         self.cfg = cfg
         self.ring = ring
@@ -691,11 +693,12 @@ class Encoder:
             self.last_exit = rc
             self._seq_no = None                          # re-seed from disk next session
             if self._shutdown.is_set() or not self._want.is_set():
-                # whoever starts it next gets sound at once if the source has recovered meanwhile
-                self._sound_back, self._mute_until = False, 0.0
-                # a settings change stops and starts again at once; keep the viewers connected for it
-                if self._shutdown.is_set() or not self._want.wait(3):
+                # a settings change stops and starts again at once; keep the viewers connected for it,
+                # and a sound source that had failed stays out of it
+                if self._shutdown.is_set() or not self._want.wait(self.LINGER):
                     self._close_push()
+                    # nobody is left: whoever comes next gets sound at once if it works again
+                    self._sound_back, self._mute_until = False, 0.0
                 continue                                 # intentional stop
             if time.time() - began > 10:
                 self.restarts = 0                        # it ran fine; this is a fresh crash

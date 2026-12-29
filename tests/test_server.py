@@ -1064,27 +1064,34 @@ def test_a_failed_sound_source_comes_back_by_itself(ring_file, tmp_path, monkeyp
     assert silent and undisturbed and loud
 
 
-def test_a_stop_forgets_that_the_sound_had_failed(ring_file, tmp_path, monkeypatch):
+@pytest.mark.parametrize("pause, sound", [(0.0, False), (0.6, True)])
+def test_only_a_real_stop_forgets_that_the_sound_had_failed(ring_file, tmp_path, monkeypatch, pause, sound):
+    """A settings change restarts at once and must not trip over the broken device again; after an idle
+    stop the next viewer gets sound without waiting for the next try."""
     path, _ = ring_file
     enc = vs.Encoder(vs.Config(rtsp_url="", hls_dir=str(tmp_path / "hls"), nice=0, encoder="x264", audio="x"),
                      vs.FrameRing(str(path)))
+    monkeypatch.setattr(enc, "LINGER", 0.2)
     monkeypatch.setattr(vs, "resolve_audio", lambda c: "spk.monitor")
     monkeypatch.setattr(enc, "video_cmd", lambda *a: [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"])
     monkeypatch.setattr(enc, "mux_cmd", lambda *a: [sys.executable, "-c", "import time; time.sleep(60)"])
     enc._mute_until = time.monotonic() + 900
-    seen = []
-    for _ in range(2):
+
+    def run():
         before = enc.sessions
         enc.ensure()
         for _ in range(60):
-            time.sleep(0.1)
-            if enc.alive() and enc.frames > 1:
-                break
-        seen.append((enc._sound, enc.sessions - before))
-        enc.stop(wait=5)
-        time.sleep(0.2)
+            time.sleep(0.05)
+            if enc.alive() and enc.sessions > before:
+                return enc._sound, enc.sessions - before
+        return None
+
+    first = run()
+    enc.stop(wait=5)
+    time.sleep(pause)
+    second = run()
     enc.shutdown()
-    assert seen == [(False, 1), (True, 1)]
+    assert first == (False, 1) and second == (sound, 1)
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not in PATH")
