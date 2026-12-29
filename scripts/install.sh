@@ -37,11 +37,12 @@ for bin in python3 ffmpeg cc curl; do
 done
 [[ $missing -eq 0 ]] || { echo "install the packages above and re-run" >&2; exit 1; }
 
-if [[ -f "${HOME}/.local/share/vulkan/implicit_layer.d/vrcap3.json" ]] ||
-   [[ -f "${HOME}/.local/share/vulkan/implicit_layer.d/vrcap2.json" ]]; then
-  echo "  ! an older vrcap registration exists — it writes to the same shm and would fight this one."
-  echo "    disable it first: mv ~/.local/share/vulkan/implicit_layer.d/vrcap3.json{,.disabled}"
-fi
+for old in vrcap vrcap2 vrcap3; do
+  if [[ -f "${HOME}/.local/share/vulkan/implicit_layer.d/$old.json" ]]; then
+    echo "  ! an older registration exists ($old.json) — it writes to the same shm and would fight this one."
+    echo "    disable it first: mv ~/.local/share/vulkan/implicit_layer.d/$old.json{,.disabled}"
+  fi
+done
 
 say "building the Vulkan layer"
 run make -C "$REPO" layer

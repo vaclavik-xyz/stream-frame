@@ -999,6 +999,15 @@ def test_our_own_names_and_addresses_work(server):
     assert get(base + "/healthz", headers={"Host": "tv.example.cz"})[0] == 200
 
 
+def test_the_installer_sets_the_variable_the_layer_waits_for():
+    """They disagreed for a while: a fresh install loaded nothing and said nothing."""
+    manifest = json.loads((ROOT / "layer" / "vrcap_layer.json").read_text())["layer"]
+    (name, value), = manifest["enable_environment"].items()
+    assert f"Environment={name}={value}\n" in (ROOT / "scripts" / "install.sh").read_text()
+    (off, value), = manifest["disable_environment"].items()
+    assert f"Environment={off}={value}\n" in (ROOT / "scripts" / "capture-off.sh").read_text()
+
+
 # --------------------------------------------------------------- hardware encoder
 
 
