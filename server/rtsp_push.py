@@ -35,6 +35,34 @@ def describe(audio: bool) -> str:
     return "\r\n".join(lines) + "\r\n"
 
 
+class Splice:
+    """Joins the RTP of consecutive encoder processes into one stream.
+
+    Every process starts with its own source id, sequence number and clock. Passed on as they are, a
+    restart looks to a browser like a different stream and it stops decoding.
+    """
+
+    def __init__(self, rate: int):
+        self.rate, self.ssrc = rate, 0x5F000000 + rate
+        self._source: int | None = None
+        self._seq_shift = self._ts_shift = 0
+        self._seq = self._ts = 0
+        self._at = 0.0
+
+    def rewrite(self, packet: bytes) -> bytes:
+        if len(packet) < 12:
+            return packet
+        head, mark, seq, ts, ssrc = struct.unpack_from(">BBHII", packet)
+        now = time.monotonic()
+        if ssrc != self._source:
+            first, self._source = self._source is None, ssrc
+            gap = 0 if first else max(1, int((now - self._at) * self.rate))
+            self._seq_shift = (0 if first else self._seq + 1) - seq
+            self._ts_shift = (0 if first else self._ts + gap) - ts
+        self._seq, self._ts, self._at = (seq + self._seq_shift) & 0xFFFF, (ts + self._ts_shift) & 0xFFFFFFFF, now
+        return struct.pack(">BBHII", head, mark, self._seq, self._ts, self.ssrc) + packet[12:]
+
+
 class Publisher:
     """Two loopback UDP ports in, one RTSP/TCP connection out."""
 
@@ -47,6 +75,7 @@ class Publisher:
         self.last_error = ""
         self._pending: collections.deque = collections.deque(maxlen=120)
         self._delays: collections.deque = collections.deque(maxlen=120)
+        self._splice = [Splice(90000), Splice(48000)]
         self._socks = [self._listen()] + ([self._listen()] if audio else [])
         self.ports = [s.getsockname()[1] for s in self._socks]
 
@@ -179,6 +208,7 @@ class Publisher:
                         packet = s.recv(65536)
                         if channel[s] == 0 and len(packet) > 1 and packet[1] & 0x80:
                             self._frame_out()                # the marker bit ends a frame
+                        packet = self._splice[channel[s] // 2].rewrite(packet)
                         out += struct.pack(">BBH", 0x24, channel[s], len(packet)) + packet
                         self.packets += 1
                 except BlockingIOError:

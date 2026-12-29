@@ -689,11 +689,31 @@ class Encoder:
             self.last_exit = rc
             self._seq_no = None                          # re-seed from disk next session
             if self._shutdown.is_set() or not self._want.is_set():
+                # a settings change stops and starts again at once; keep the viewers connected for it
+                if self._shutdown.is_set() or not self._want.wait(3):
+                    self._close_push()
                 continue                                 # intentional stop
             if time.time() - began > 10:
                 self.restarts = 0                        # it ran fine; this is a fresh crash
             self.restarts += 1
             self._shutdown.wait(min(0.2 * self.restarts, 3.0))
+        self._close_push()
+
+    def _publisher(self, opus: bool) -> rtsp_push.Publisher:
+        """The connection to MediaMTX. It outlives encoder restarts, so viewers see a short freeze
+        instead of losing the stream; only a change in the number of tracks needs a new one."""
+        if self._push is not None and self._push.audio != opus:
+            self._close_push()
+        if self._push is None:
+            self._push = rtsp_push.Publisher(self.cfg.rtsp_url or "", opus, log)
+            self._push.start()
+        return self._push
+
+    def _close_push(self) -> None:
+        with self._lock:
+            push, self._push = self._push, None
+        if push is not None:
+            push.close()
 
     def _run_session(self) -> int:
         cfg = self.cfg
@@ -775,8 +795,7 @@ class Encoder:
         began = time.monotonic()
         try:
             if cfg.rtsp_url:
-                push = rtsp_push.Publisher(cfg.rtsp_url, opus, log)
-                push.start()
+                push = self._publisher(opus)
             ports = push.ports if push else []
             rtp_port = ports[0] if ports else None
             mux_cmd = self.mux_cmd(start_no, epoch, audio, ports[1] if opus else None,
@@ -797,7 +816,7 @@ class Encoder:
                 stdin=subprocess.DEVNULL if hw or cfg.v4l2_device() else subprocess.PIPE)
             mux.stdin.close()                 # the encoder owns it now; ours would hide its end
             with self._lock:
-                self._proc, self._mux, self._push = proc, mux, push
+                self._proc, self._mux = proc, mux
                 self._over.clear()
             self._sound = bool(audio)
             self.sessions += 1
@@ -811,10 +830,8 @@ class Encoder:
                     log("audio: the sound source failed, continuing without it for a minute")
                     self._mute_until = time.monotonic() + 60
                 self._finish_mux(mux)
-            if push is not None:
-                push.close()
             with self._lock:
-                self._proc = self._mux = self._push = None
+                self._proc = self._mux = None
                 self._over.set()
             self._close_log(fferr)
 

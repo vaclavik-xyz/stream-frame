@@ -106,6 +106,22 @@ def test_packets_keep_their_track(pair):
     assert sorted(server.packets) == [(0, b"\x80\x60picture"), (2, b"\x80\x61sound")]
 
 
+def rtp(seq, ts, ssrc, body=b"x"):
+    return struct.pack(">BBHII", 0x80, 0x60, seq, ts, ssrc) + body
+
+
+def test_a_new_encoder_continues_the_same_stream():
+    splice = rtsp_push.Splice(90000)
+    fields = lambda p: struct.unpack_from(">HII", p, 2)  # noqa: E731
+    a = fields(splice.rewrite(rtp(65535, 1000, 7)))
+    b = fields(splice.rewrite(rtp(0, 2500, 7)))
+    assert b[0] == (a[0] + 1) & 0xFFFF and b[1] - a[1] == 1500       # untouched within one process
+    time.sleep(0.05)
+    c = fields(splice.rewrite(rtp(31000, 4000000000, 99)))
+    assert c[0] == (b[0] + 1) & 0xFFFF and c[2] == a[2]
+    assert 0.04 * 90000 < c[1] - b[1] < 0.5 * 90000                  # the pause is as long as it was
+
+
 def test_a_picture_does_not_wait_for_sound(pair):
     server, push = pair
     began = time.time()

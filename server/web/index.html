@@ -576,7 +576,7 @@
       net.via = (remote && (remote.address || remote.ip)) || net.via;
     }
     if (!video) {
-      if (Date.now() - net.seen > 6000 && status && status.fps > 5) { net.seen = Date.now(); reconnect("connected but no picture"); }
+      if (Date.now() - net.seen > 3000 && status && status.fps > 5) { net.seen = Date.now(); reconnect("connected but no picture"); }
       return;
     }
     const last = net.last; net.last = video;
@@ -590,7 +590,7 @@
       // the pieces a page can measure, plus what it cannot: picking the frame up and putting it on the
       // screen. scripts/latency_bench.py reads the true number out of the picture; the rest came to 38 ms.
       net.ms = encode + (net.rtt || 0) / 2 + net.jitter + decode + 38;
-    } else if (Date.now() - net.seen > 6000 && status && status.fps > 5) {
+    } else if (Date.now() - net.seen > 3000 && status && status.fps > 5) {
       net.seen = Date.now();
       reconnect("connected but no picture");
     }
