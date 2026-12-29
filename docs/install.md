@@ -131,4 +131,4 @@ long as the default is the right one. When the headset moves the default elsewhe
 `Environment=STREAMFRAME_AUDIO=<sink>.monitor`. For a manual run the same value works as `--audio`.
 
 HLS and recordings carry AAC, WebRTC and RTSP carry Opus. A sound device that fails costs the sound, not
-the picture: the daemon goes on without it and tries again after a minute.
+the picture: the daemon goes on without it and tries again after a minute, then at growing intervals.

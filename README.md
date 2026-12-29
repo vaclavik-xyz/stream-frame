@@ -48,7 +48,7 @@ The numbers come from `scripts/latency_bench.py`, which reads a clock out of the
   do not want to install anything, `--source v4l2:/dev/video99` reads SteamVR's own headset view instead.
 - **On demand.** Nothing is encoded while nobody watches; the first HTTP request starts ffmpeg,
   120 s of silence stops it. Connecting over RTSP wakes it through `runOnDemand`.
-- **Supervised encoder.** ffmpeg dying is a two-second freeze, not a dead stream: automatic restart,
+- **Supervised encoder.** an encoder dying is a 0.3 s freeze, not a dead stream: automatic restart,
   segment numbering preserved so players do not see a discontinuity.
 - **Flat picture for a TV.** The left eye's fish-eye image is unwarped to 16:9 (`mono-flat`), because a
   side-by-side stereo frame on a TV is useless. Stereo and square layouts are one flag away.
@@ -231,8 +231,8 @@ deck-stream.sh stop     # stop mpv; in Game Mode close the browser with B
 | stays in Game Mode | yes | no, switches to the desktop |
 | latency | live if Steam's browser plays WebRTC (not re-tested on the Deck yet), else ~3 s | under 1 s |
 | CPU on the Deck | ~75 % of one core (CEF) | ~25 %, hardware decoded |
-| picture | identical — one ffmpeg encodes once and tees the same H.264 to both | |
-| sound | AAC 128k, starts muted, tap to unmute | Opus 96k |
+| picture | identical — one encode feeds both | |
+| sound | Opus live, AAC on the HLS fallback; starts muted, tap to unmute | Opus 96k |
 
 `--browser` and `--mpv` force a route. The mpv route survives an SSH disconnect, because the player
 runs in its own systemd unit.
@@ -263,8 +263,8 @@ page. With the settings panel open the same d-pad walks its sliders and dropdown
 toolbar, so the panel is usable without a mouse too.
 
 A container pad shows up twice — once itself, once as a virtual pad Steam Input mirrors it into — so
-presses are latched by action and released before they fire again. The poll runs on a message-channel
-pump rather than a timer: a background or overlay tab throttles `setInterval` to once a second and
+presses are latched by action and released before they fire again. The poll is paced
+by a worker, not by the page's own timer: a background or overlay tab throttles `setInterval` to once a second and
 stops `requestAnimationFrame`, and a quick tap that lands between two polls looks like a dead button.
 
 ## Tested on

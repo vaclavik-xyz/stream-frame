@@ -66,7 +66,7 @@ Roughly 1.5 % of compositor frame time at 1440×1440.
   nothing to install. Half the per-eye resolution (960×1080), already flat, and it exists only while
   SteamVR runs.
 
-The daemon behaves the same in both modes (on demand, supervised, idle stop, tee to HLS + RTSP); only the
+The daemon behaves the same in both modes (on demand, supervised, idle stop, HLS and WebRTC); only the
 `fps` metric comes from a different place — sampled from the ring, or read from ffmpeg's `-progress` file.
 
 ## Gaze (optional, orthogonal to the source)

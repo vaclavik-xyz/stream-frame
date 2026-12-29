@@ -452,7 +452,8 @@ class Encoder:
         self._proc: subprocess.Popen | None = None
         self._mux: subprocess.Popen | None = None
         self._push: rtsp_push.Publisher | None = None
-        self._mute_until = 0.0
+        self._mute_until = 0.0                # monotonic time to try a failed sound source again, 0 = none failed
+        self._mute_for = 60.0
         self._sound = False
         self._hw_path: str | None = None      # None = not looked for yet, "" = there is none
         self._hw_failed = False
@@ -747,6 +748,10 @@ class Encoder:
             return -1
         return self._run_pipeline(0, 0, f"source={device}", self._watch_device)
 
+    def _sound_is_due(self) -> bool:
+        """True once the pause after a failed sound source is over: start again, this time with it."""
+        return bool(self._mute_until and not self._sound and time.monotonic() >= self._mute_until)
+
     def _watch_device(self, proc: subprocess.Popen) -> int:
         return self._watch(proc, lambda: None)
 
@@ -769,6 +774,8 @@ class Encoder:
             if mux is not None and mux.poll() is not None:
                 self.last_error = f"muxer exited (rc={mux.returncode})"
                 break                                 # HLS and sound are gone; start the pair again
+            if self._sound_is_due():
+                break
             tick()
             time.sleep(0.1)
         asked = proc.poll() is None
@@ -827,8 +834,11 @@ class Encoder:
             if mux is not None:
                 if audio and mux.poll() is not None and time.monotonic() - began < 10:
                     # a sound device that went away must cost the sound, not the picture
-                    log("audio: the sound source failed, continuing without it for a minute")
-                    self._mute_until = time.monotonic() + 60
+                    log(f"audio: the sound source failed, next try in {self._mute_for:.0f} s")
+                    self._mute_until = time.monotonic() + self._mute_for
+                    self._mute_for = min(self._mute_for * 2, 900.0)      # each try costs a short freeze
+                elif audio:
+                    self._mute_until, self._mute_for = 0.0, 60.0
                 self._finish_mux(mux)
             with self._lock:
                 self._proc = self._mux = None
@@ -902,6 +912,8 @@ class Encoder:
                 if mux is not None and mux.poll() is not None:
                     self.last_error = f"muxer exited (rc={mux.returncode})"
                     break                             # HLS and sound are gone; start the pair again
+                if self._sound_is_due():
+                    break
                 now = time.monotonic()
                 if now - t_stat > 2:
                     t_stat = now

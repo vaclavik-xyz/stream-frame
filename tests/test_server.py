@@ -1031,6 +1031,31 @@ def test_the_publisher_outlives_the_encoder(monkeypatch):
     assert made[-1].closed and enc._push is None
 
 
+def test_a_failed_sound_source_is_tried_again(ring_file, tmp_path, monkeypatch):
+    path, _ = ring_file
+    cfg = vs.Config(rtsp_url="", hls_dir=str(tmp_path / "hls"), nice=0, encoder="x264", audio="spk.monitor")
+    enc = vs.Encoder(cfg, vs.FrameRing(str(path)))
+    enc._mute_for = 1.5
+    broken = [True]
+    monkeypatch.setattr(enc, "video_cmd", lambda *a: [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"])
+    monkeypatch.setattr(enc, "mux_cmd", lambda start, epoch, audio=None, *a: [
+        sys.executable, "-c", "raise SystemExit(1)" if audio and broken[0] else "import time; time.sleep(60)"])
+
+    def until(check):
+        for _ in range(100):
+            if check():
+                return True
+            time.sleep(0.1)
+        return False
+
+    enc.ensure()
+    silent = until(lambda: enc.alive() and enc._mute_until and not enc._sound)
+    broken[0] = False                         # the device is back; nobody touches the stream
+    loud = until(lambda: enc.alive() and enc._sound)
+    enc.shutdown()
+    assert silent and loud
+
+
 # --------------------------------------------------------------- hardware encoder
 
 

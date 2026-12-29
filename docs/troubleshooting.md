@@ -90,11 +90,9 @@ systemctl --user status mediamtx.service
 curl -s http://127.0.0.1:9997/v3/paths/list | python3 -m json.tool | grep -E '"name"|"ready"'
 ```
 
-`ready: false` means nothing is publishing. The tee output needs `rtsp_transport=tcp` (default UDP
-silently drops on busy wifi) and the HLS child needs its options **inside** the bracket:
-`[f=hls:hls_segment_filename=/tmp/x/live%d.ts]/tmp/x/live.m3u8`. Move that option to the command line
-and ffmpeg exits immediately — and because the branch carries `onfail=ignore`, HLS may keep working
-while RTSP stays empty, which makes it look like a MediaMTX problem.
+`ready: false` means nothing is publishing. The encoder sends RTP to a loopback port and
+`server/rtsp_push.py` publishes it: look for `webrtc: cannot publish to …` in the daemon's log, and for
+`publishing` and `last_error` in `/status`. It reconnects by itself every half second.
 
 ## Sound is missing from the stream
 

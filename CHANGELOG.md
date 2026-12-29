@@ -13,7 +13,8 @@ All notable changes to this project are documented here. The format follows
   it cannot. `--encoder x264` turns it off.
 - The player shows the real delay and the route, explains a fallback to HLS, and leaves HLS by itself.
 - HLS segments are 1 s long: 2-3 s behind instead of 6.
-- The WebRTC handshake moved to `http://<host>:8101/whep`; port 8889 is on loopback now. **Media needs port
+- The WebRTC handshake moved to `http://<host>:8101/whep`; port 8889 is on loopback now. Remove an old
+  `--webrtc-url` / `STREAMFRAME_WEBRTC` that points at the headset: it is only for MediaMTX elsewhere. **Media needs port
   8189, UDP or TCP.**
 
 ### Security
@@ -37,8 +38,8 @@ All notable changes to this project are documented here. The format follows
 ### Added
 - The player page can be driven without a mouse: the d-pad walks a selection across the toolbar,
   A presses, B steps back, up/down is volume, X clips. The 8BitDo Pro 2 on the Deck is seen twice
-  (itself and Steam's virtual pad), so presses are latched per action, and the poll runs on a
-  message-channel pump because a throttled overlay tab loses quick taps between timer ticks.
+  (itself and Steam's virtual pad), so presses are latched per action, and the poll is
+  paced by a worker because a throttled overlay tab loses quick taps between timer ticks.
 - B is not bound on purpose — in Steam's overlay browser it closes the page — so stepping back sits
   on View / LB, and the d-pad walks the settings panel's fields while that panel is open.
 - `deck-stream.sh start` now follows the session it is in: in Game Mode it opens the player page in

@@ -88,7 +88,7 @@ from Stream Frame: any player, no client, seconds of buffer allowed, and a pictu
 
 ## Where Stream Frame sits
 
-- **Not** an interactive VR streaming stack like ALVR/WiVRn: RTSP/WebRTC lands at roughly 0.3–0.8 s here,
+- **Not** an interactive VR streaming stack like ALVR/WiVRn: RTSP/WebRTC lands at roughly about 55 ms here,
   an order of magnitude above a panel-synchronised client. It is for watching, recording and sharing,
   not for playing.
 - **Not** an app: no viewer to install, no SSH in the path, no vendor account. One URL, any player.
