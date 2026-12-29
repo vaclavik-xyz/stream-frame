@@ -26,6 +26,7 @@ import argparse
 import fcntl
 import hmac
 import http.server
+import ipaddress
 import json
 import mmap
 import os
@@ -183,6 +184,7 @@ class Config:
     fps: int = 60
     bitrate: str = "4M"
     preset: str = "ultrafast"
+    encoder: str = "auto"              # auto = the video chip when bin/sfenc can use it | x264
     layout: str = "mono-flat"
     vf: str | None = None              # raw ffmpeg filter override
     source: str = "ring"               # "ring" (Vulkan layer) or "v4l2:/dev/video99"
@@ -207,9 +209,13 @@ class Config:
     mediamtx_api: str = "http://127.0.0.1:9997"
     webrtc_url: str = ""               # MediaMTX's WebRTC page when it is not on this machine
     token: str = ""
+    allow_host: str = ""               # extra names this page may be opened under, comma separated
     settings: str = "auto"             # where verified settings are stored; "" turns persistence off
     verbose: bool = False
     page: str = field(default="")
+
+    def host_names(self) -> list[str]:
+        return [n.strip().lower() for n in self.allow_host.split(",") if n.strip()]
 
     def whep_url(self) -> str:
         return (self.webrtc_url or f"http://127.0.0.1:8889/{RTSP_PATH}").rstrip("/") + "/whep"
@@ -362,6 +368,22 @@ class FrameRing:
         self.width, self.height, self.slot_size = w, h, slot_size
         return True
 
+    def newest(self) -> int:
+        """Sequence number of the last frame the compositor published."""
+        with self._lock:
+            if self._mm is None or not self.slot_size:
+                return 0
+            return max(self._seq(i) for i in range(SLOTS))
+
+    def peek(self) -> None:
+        """Notice new frames without copying them, for when something else does the reading."""
+        with self._lock:
+            if self._mm is None or not self.slot_size:
+                return
+            newest = max(self._seq(i) for i in range(SLOTS))
+            if newest != self.last_seq:
+                self.last_seq, self.last_at = newest, time.monotonic()
+
     def _seq(self, slot: int) -> int:
         assert self._mm is not None
         return struct.unpack_from("<Q", self._mm, HDR + slot * self.slot_size)[0]
@@ -432,6 +454,9 @@ class Encoder:
         self._push: rtsp_push.Publisher | None = None
         self._mute_until = 0.0
         self._sound = False
+        self._hw_path: str | None = None      # None = not looked for yet, "" = there is none
+        self._hw_failed = False
+        self._encoder_name = ""
         self._over = threading.Event()        # set while no session is running
         self._over.set()
         self.frames = 0            # frames pushed since daemon start
@@ -530,7 +555,10 @@ class Encoder:
             cmd += ["-threads", str(cfg.threads)]
         cmd += ["-c:v", "libx264", "-preset", cfg.preset, "-tune", "zerolatency",
                 "-maxrate", cfg.bitrate, "-bufsize", str(mem_suffix(cfg.bitrate) * 2),
-                "-g", str(max(1, cfg.fps // 2)), "-b:v", cfg.bitrate, "-pix_fmt", "yuv420p"]
+                # keyframes by the clock, not by count: while the picture stands still only ten frames
+                # a second arrive, and segments and new viewers would wait three seconds for one
+                "-force_key_frames", "expr:gte(t,n_forced*0.5)", "-g", str(cfg.fps * 4),
+                "-b:v", cfg.bitrate, "-pix_fmt", "yuv420p"]
         copy = "f=mpegts:mpegts_copyts=1:flush_packets=1"
         if rtp_port is None:
             return cmd + ["-f", "tee", "-map", "0:v", f"[{copy}]pipe:1"]
@@ -543,11 +571,27 @@ class Encoder:
                       f"[f=rtp:use_fifo=0:onfail=ignore:payload_type={rtsp_push.VIDEO_PT}]"
                       f"rtp://127.0.0.1:{rtp_port}?pkt_size=1200|[{copy}:onfail=ignore]pipe:1"]
 
+    def hw_binary(self) -> str | None:
+        """Path of the hardware encoder helper when it can carry this configuration, else None."""
+        cfg = self.cfg
+        if (cfg.encoder == "x264" or self._hw_failed or cfg.v4l2_device() or cfg.vf
+                or cfg.layout == "passthrough"):
+            return None
+        if self._hw_path is None:
+            self._hw_path = find_sfenc()
+        return self._hw_path or None
+
+    def hw_cmd(self, binary: str, epoch: float, rtp_port: int | None) -> list[str]:
+        cfg = self.cfg
+        return [binary, "--shm", cfg.shm, "--layout", cfg.layout, "--fps", str(cfg.fps),
+                "--bitrate", str(mem_suffix(cfg.bitrate)), "--rtp", str(rtp_port or 0),
+                "--epoch", f"{epoch:.6f}", "--stats", self._progress_path()]
+
     def mux_cmd(self, start_no: int, epoch: float, audio: str | None = None,
-                opus_port: int | None = None) -> list[str]:
+                opus_port: int | None = None, container: str = "mpegts") -> list[str]:
         cfg = self.cfg
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostats", "-copyts",
-               "-probesize", "200000", "-fflags", "nobuffer", "-f", "mpegts", "-i", "pipe:0"]
+               "-probesize", "200000", "-fflags", "nobuffer", "-f", container, "-i", "pipe:0"]
         maps = ["-map", "0:v"]
         if audio:
             cmd += audio_input_args(audio, epoch)
@@ -585,21 +629,34 @@ class Encoder:
     def _progress_path(self) -> str:
         return f"/tmp/streamframe-progress-{self.cfg.port}.log"
 
-    def encoder_fps(self) -> float:
-        """fps reported by ffmpeg itself (-progress), good for sources we cannot sample."""
+    def _progress(self, key: str) -> float:
+        """Latest value of `key` from the encoder's own report; 0.0 when there is none.
+
+        ffmpeg appends to this file for as long as it runs, so only the end of it is read.
+        """
         try:
-            with open(self._progress_path(), encoding="utf-8", errors="replace") as fh:
-                lines = fh.readlines()[-40:]
+            with open(self._progress_path(), "rb") as fh:
+                fh.seek(max(0, os.fstat(fh.fileno()).st_size - 2048))
+                lines = fh.read().decode("utf-8", "replace").splitlines()
         except OSError:
             return 0.0
-        fps = 0.0
-        for line in lines:
-            if line.startswith("fps="):
+        for line in reversed(lines):
+            if line.startswith(key + "="):
                 try:
-                    fps = float(line.split("=", 1)[1].strip())
+                    return float(line.split("=", 1)[1].strip())
                 except ValueError:
-                    pass
-        return fps
+                    return 0.0
+        return 0.0
+
+    def encoder_fps(self) -> float:
+        """fps reported by the encoder itself, good for sources we cannot sample."""
+        return self._progress("fps")
+
+    def encode_ms(self) -> float | None:
+        """Typical time from picking a frame up to its last packet leaving."""
+        if self._encoder_name == "hardware":
+            return self._progress("encode_ms") or None
+        return self._push.delay_ms() if self._push else None
 
     def _segment_base(self) -> int:
         """Segment numbers must keep growing across restarts, or a browser replays a cached
@@ -650,6 +707,15 @@ class Encoder:
             return -1
         width, height = self.ring.width, self.ring.height
         frame_bytes = width * height * 4
+        hw = self.hw_binary()
+        if hw:
+            began = time.monotonic()
+            rc = self._run_pipeline(width, height, f"{width}x{height}, hardware", self._watch_hw, hw)
+            if rc not in (0, None) and time.monotonic() - began < 10 and self._want.is_set():
+                self._hw_failed = True
+                log("hardware encoder failed, using x264 until the daemon restarts (see "
+                    "/tmp/streamframe-ffmpeg.log)")
+            return rc
         return self._run_pipeline(width, height, f"{width}x{height}",
                                   lambda proc: self._feed(proc, frame_bytes))
 
@@ -662,20 +728,41 @@ class Encoder:
         return self._run_pipeline(0, 0, f"source={device}", self._watch_device)
 
     def _watch_device(self, proc: subprocess.Popen) -> int:
+        return self._watch(proc, lambda: None)
+
+    def _watch_hw(self, proc: subprocess.Popen) -> int:
+        """The helper reads the ring itself; keep the numbers the page asks about up to date."""
+        before = self.frames
+
+        def tick() -> None:
+            self.ring.peek()
+            if self.ring.stale():
+                self.ring.open()
+            self.frames = before + int(self._progress("frame"))
+        return self._watch(proc, tick)
+
+    def _watch(self, proc: subprocess.Popen, tick) -> int:
         while proc.poll() is None:
             if self._shutdown.is_set() or not self._want.is_set():
-                proc.terminate()
                 break
-            time.sleep(0.2)
+            mux = self._mux
+            if mux is not None and mux.poll() is not None:
+                self.last_error = f"muxer exited (rc={mux.returncode})"
+                break                                 # HLS and sound are gone; start the pair again
+            tick()
+            time.sleep(0.1)
+        asked = proc.poll() is None
+        if asked:
+            proc.terminate()
         try:
             rc = proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
             rc = -1
         log(f"encoder stopped (rc={rc})")
-        return rc if rc is not None else -1
+        return 0 if asked else rc
 
-    def _run_pipeline(self, width: int, height: int, what: str, drive) -> int:
+    def _run_pipeline(self, width: int, height: int, what: str, drive, hw: str | None = None) -> int:
         """Start both processes and the publisher, hand the encoder to `drive`, take it all down again."""
         cfg = self.cfg
         start_no = self._segment_base()
@@ -691,15 +778,23 @@ class Encoder:
                 push = rtsp_push.Publisher(cfg.rtsp_url, opus, log)
                 push.start()
             ports = push.ports if push else []
-            mux_cmd = self.mux_cmd(start_no, epoch, audio, ports[1] if opus else None)
-            video_cmd = self.video_cmd(width, height, epoch, ports[0] if ports else None)
+            rtp_port = ports[0] if ports else None
+            mux_cmd = self.mux_cmd(start_no, epoch, audio, ports[1] if opus else None,
+                                   "flv" if hw else "mpegts")
+            video_cmd = (self.hw_cmd(hw, epoch, rtp_port) if hw
+                         else self.video_cmd(width, height, epoch, rtp_port))
+            self._encoder_name = "hardware" if hw else "x264"
+            try:
+                os.unlink(self._progress_path())      # numbers of the previous session are not ours
+            except OSError:
+                pass
             if cfg.verbose:
                 log("encoder:", " ".join(video_cmd))
                 log("muxer:", " ".join(mux_cmd))
             mux = subprocess.Popen(self._nice(mux_cmd, cfg.nice), stdin=subprocess.PIPE, stderr=fferr)
             proc = subprocess.Popen(
                 self._nice(video_cmd, cfg.nice), stderr=fferr, stdout=mux.stdin,
-                stdin=subprocess.DEVNULL if cfg.v4l2_device() else subprocess.PIPE)
+                stdin=subprocess.DEVNULL if hw or cfg.v4l2_device() else subprocess.PIPE)
             mux.stdin.close()                 # the encoder owns it now; ours would hide its end
             with self._lock:
                 self._proc, self._mux, self._push = proc, mux, push
@@ -875,7 +970,8 @@ class Encoder:
             "layout": self.cfg.layout,
             "bitrate": self.cfg.bitrate,
             "readers": self.readers(),
-            "encode_ms": self._push.delay_ms() if self._push else None,
+            "encode_ms": self.encode_ms() if self.alive() else None,
+            "encoder_name": self._encoder_name,
             "publishing": bool(self._push and self._push.connected),
             "sound": self._sound,
             "hls_time": self.cfg.hls_time,
@@ -1236,6 +1332,22 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             raise ValueError("expected a JSON object")
         return data
 
+    def _known_host(self) -> bool:
+        """False when the browser was sent here under a name that is not ours.
+
+        A web site can point its own domain at this address (DNS rebinding) and the browser then treats
+        our answers as that site's own. Addresses and local names cannot be claimed by anybody else.
+        """
+        host = self.headers.get("Host", "")
+        name = (host[1:].split("]")[0] if host.startswith("[") else host.split(":")[0]).lower().rstrip(".")
+        if not name or "." not in name or name.endswith((".local", ".ts.net", ".lan", ".home.arpa")):
+            return True
+        try:
+            ipaddress.ip_address(name)
+            return True
+        except ValueError:
+            return name in (os.uname().nodename.lower(), *self.cfg.host_names())
+
     def _same_origin(self) -> bool:
         """False for a request another web site makes through the viewer's browser."""
         origin = self.headers.get("Origin")
@@ -1276,6 +1388,16 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self._send(body)
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        if not self._known_host():
+            self.close_connection = True
+            self._json({"error": "unknown host name, open this page by its address "
+                                 "(or allow the name with --allow-host)"}, 403)
+            return False
+        return True
 
     def do_DELETE(self):
         url = urlparse(self.path)
@@ -1654,6 +1776,20 @@ def audio_input_args(audio: str, epoch: float | None = None) -> list[str]:
 _OPUS: bool | None = None
 
 
+def find_sfenc() -> str:
+    """The hardware encoder helper, "" when it is not built or this machine has no such encoder."""
+    for path in (os.path.join(HERE, "..", "bin", "sfenc"), os.path.join(HERE, "..", "build", "sfenc")):
+        if os.access(path, os.X_OK):
+            try:
+                out = subprocess.run([path, "--probe"], capture_output=True, text=True, timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if out.returncode == 0:
+                return os.path.abspath(path)
+            log(f"hardware encoder not usable: {out.stderr.strip()}")
+    return ""
+
+
 def libopus_available() -> bool:
     """MediaMTX hands WebRTC an Opus track or nothing; without the encoder the browser stays silent."""
     global _OPUS
@@ -1686,6 +1822,7 @@ def watchdog(cfg: Config, enc: Encoder, ring: FrameRing) -> None:
     """Idle stop, bitrate adaptation, recording limit. Never raises out of the loop."""
     ticks = 0
     slow, downgrades = 0, 0
+    mark = (0.0, 0, 0, -1)                      # clock, ring sequence, frames encoded, session
     while True:
         time.sleep(5)
         ticks += 1
@@ -1693,9 +1830,14 @@ def watchdog(cfg: Config, enc: Encoder, ring: FrameRing) -> None:
             # the compositor has to be producing full-rate frames: if the *game* runs at 40 fps,
             # the encoder will too, and that is not starvation — lowering the bitrate would only
             # make a healthy picture worse
-            src = ring.fps()
-            got = enc.encoder_fps()
-            starving = bool(src and got and src > 0.9 * cfg.fps and got < 0.85 * cfg.fps)
+            # both counted over the same ten seconds: ffmpeg's own fps is an average since it started,
+            # which stays low for minutes after a pause and used to cost a healthy stream its bitrate
+            seen = (time.monotonic(), ring.newest(), enc.frames, enc.sessions)
+            took, src, got = seen[0] - mark[0], 0.0, 0.0
+            if mark[3] == seen[3] and took > 0:
+                src, got = (seen[1] - mark[1]) / took, (seen[2] - mark[2]) / took
+            mark = seen
+            starving = src > 0.9 * cfg.fps and got < 0.85 * cfg.fps
             slow = slow + 1 if starving else 0
             if slow >= 3 and downgrades < 2 and enc.uptime() > 20:
                 bitrate = max(1_500_000, int(mem_suffix(cfg.bitrate) * 0.7))
@@ -1731,6 +1873,8 @@ def build_config(argv=None) -> Config:
     ap.add_argument("--fps", type=int, default=60)
     ap.add_argument("--bitrate", default="4M")
     ap.add_argument("--preset", default="ultrafast")
+    ap.add_argument("--encoder", default=_env("ENCODER", "auto"), choices=("auto", "x264"),
+                    help="auto = the headset's video chip when it is usable, x264 = always the CPU")
     ap.add_argument("--layout", default=None, choices=sorted(LAYOUTS),
                     help="mono-flat (default for the ring), passthrough (default for a device), "
                          "mono-round, stereo, mono-flat-right")
@@ -1773,6 +1917,8 @@ def build_config(argv=None) -> Config:
     ap.add_argument("--mediamtx-api", default="http://127.0.0.1:9997")
     ap.add_argument("--webrtc-url", default=_env("WEBRTC", ""))
     ap.add_argument("--token", default=_env("TOKEN", ""))
+    ap.add_argument("--allow-host", default=_env("ALLOW_HOST", ""),
+                    help="extra host names the page may be opened under, e.g. behind a reverse proxy")
     ap.add_argument("--settings", default=_env("SETTINGS", "auto"),
                     help='where settings changed from the player are stored: "auto" '
                          '(~/.config/streamframe/settings.json), a path, or "" for memory only')

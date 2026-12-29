@@ -130,6 +130,7 @@ def test_mediamtx_gets_an_opus_track_for_webrtc(tmp_path):
         f"rtpAddress: 127.0.0.1:{rtp_port}\n"
         f"rtcpAddress: 127.0.0.1:{rtcp_port}\n"
         "rtspTransports: [tcp]\n"          # no UDP ports to fight over in a test run
+        "moq: no\n"                        # writes auto.crt/auto.key into the working directory
         "rtmp: no\nhls: no\nwebrtc: no\nsrt: no\n"
         "paths:\n  all_others:\n"
     )

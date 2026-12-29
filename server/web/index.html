@@ -433,6 +433,9 @@
       pc.addTransceiver("audio", { direction: "recvonly" });
       pc.ontrack = (ev) => {
         s.stream.addTrack(ev.track);
+        // a track nobody plays is not decoded, and a decoded frame is what we are waiting for
+        if (!s.sink) { s.sink = document.createElement("video"); s.sink.muted = s.sink.playsInline = true;
+          s.sink.srcObject = s.stream; s.sink.play().catch(() => {}); }
         // a game is watched live: play what has arrived instead of saving some up
         try { ev.receiver.jitterBufferTarget = 0; } catch (e) {}
         try { ev.receiver.playoutDelayHint = 0; } catch (e) {}
@@ -460,6 +463,14 @@
         for (const c of far) await pc.addIceCandidate(c).catch(() => {});
         if (!(far.length && await wait(6000))) throw new Error("no route for live video");
       }
+      // connected is not the same as watching: only a decoded frame proves this browser can play it
+      const frames = async () => { let n = 0; (await pc.getStats()).forEach((r) => {
+        if (r.type === "inbound-rtp" && r.kind === "video") n = r.framesDecoded || 0; }); return n; };
+      const idle = !(status && status.fps > 5);           // nothing is being rendered, so nothing can arrive
+      for (const end = Date.now() + 5000; !(await frames());) {
+        if (Date.now() > end) { if (idle) break; throw new Error("connected, but no picture arrived"); }
+        await sleep(50);
+      }
       return s;
     } catch (err) { closeRtc(s); throw err; }
   }
@@ -467,6 +478,7 @@
   function closeRtc(s) {
     if (!s) return;
     s.pc.onconnectionstatechange = null;
+    if (s.sink) { s.sink.srcObject = null; s.sink = null; }
     try { s.pc.close(); } catch (e) {}
     if (s.whep) { fetch(qs(s.whep.replace(/^\//, "")), { method: "DELETE" }).catch(() => {}); s.whep = null; }
   }
@@ -475,6 +487,7 @@
     if (mode === "hls") { try { v.pause(); } catch (e) {} v.removeAttribute("src"); }
     mode = "webrtc"; live = s; slowWhy = ""; net.last = null; net.seen = Date.now();
     v.srcObject = s.stream;
+    if (s.sink) { s.sink.srcObject = null; s.sink = null; }
     v.play().catch((e) => { if (e.name === "NotAllowedError") say("tap the video to start"); });
     s.pc.onconnectionstatechange = async () => {
       const state = s.pc.connectionState;
@@ -516,7 +529,7 @@
     if (mode !== "hls" || wantHls || !canRtc) return;
     const turn = ++connecting;
     try {
-      const s = await openRtc(0);
+      const s = await openRtc(0);                         // resolves on a decoded frame, so no black flash
       if (turn !== connecting || mode !== "hls" || wantHls) return closeRtc(s);
       beacon("back on webrtc");
       adopt(s);
@@ -562,7 +575,10 @@
       const remote = all.get(pair.remoteCandidateId);
       net.via = (remote && (remote.address || remote.ip)) || net.via;
     }
-    if (!video) return;
+    if (!video) {
+      if (Date.now() - net.seen > 6000 && status && status.fps > 5) { net.seen = Date.now(); reconnect("connected but no picture"); }
+      return;
+    }
     const last = net.last; net.last = video;
     if (last && video.framesDecoded > last.framesDecoded) {
       net.seen = Date.now();
@@ -690,7 +706,7 @@
     let transport;
     if (mode === "hls") {
       const late = hlsDelay();
-      transport = "path      HLS" + (late != null ? "  <b>" + late.toFixed(1) + "</b> s behind" : "") + "\n";
+      transport = "path      HLS" + (late != null ? "  <b>≈ " + late.toFixed(1) + "</b> s behind" : "") + "\n";
     } else {
       transport = "path      WebRTC  " + (live ? live.pc.connectionState : "off") + "\n" +
         "delay     " + (net.ms != null ? "<b>≈ " + Math.round(net.ms) + "</b> ms  (encode " +
@@ -859,7 +875,7 @@
     chipRate.textContent = status.bitrate || "";
     const late = mode === "hls" ? hlsDelay() : (live && net.ms != null ? net.ms / 1000 : null);
     chipAge.textContent = late == null ? "" :
-      late < 1 ? Math.round(late * 1000) + " ms" : late.toFixed(1) + " s behind";
+      late < 1 ? Math.round(late * 1000) + " ms" : "≈ " + late.toFixed(1) + " s behind";
     chipAge.title = "from the headset to this screen";
     chipAge.classList.toggle("ok", late != null && late < 0.2);
     chipAge.classList.toggle("late", late != null && late >= 1);

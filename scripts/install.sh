@@ -46,9 +46,15 @@ fi
 say "building the Vulkan layer"
 run make -C "$REPO" layer
 
+say "building the hardware encoder helper"
+run make -C "$REPO" sfenc || echo "  ! not built — the CPU will encode instead, at about ten times the cost" >&2
+
 say "installing to $PREFIX"
 run install -d "$PREFIX/bin" "$PREFIX/layer" "$PREFIX/config" "$PREFIX/server/web"
 run install -m 755 "$REPO/build/libvrcap.so"      "$PREFIX/layer/libvrcap.so"
+if [[ $DRY -eq 1 || -f "$REPO/build/sfenc" ]]; then
+  run install -m 755 "$REPO/build/sfenc"          "$PREFIX/bin/sfenc"
+fi
 run install -m 755 "$REPO/server/streamframe.py"  "$PREFIX/server/streamframe.py"
 run install -m 644 "$REPO/server/settings.py"     "$PREFIX/server/settings.py"
 run install -m 644 "$REPO/server/gaze.py"         "$PREFIX/server/gaze.py"

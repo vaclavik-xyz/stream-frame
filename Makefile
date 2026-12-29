@@ -9,7 +9,10 @@ LAYER_SRC   := layer/vrcap.c
 LAYER_OUT   := build/libvrcap.so
 MANIFEST    := layer/vrcap_layer.json
 
-.PHONY: all layer test lint run install install-layer install-units clean
+# the hardware encoder helper: Linux only, optional, and quick only with the CPU's dot product
+SFENC_ARCH  ?= $(if $(filter aarch64,$(shell uname -m)),-march=armv8.2-a+dotprod,)
+
+.PHONY: all layer sfenc test lint run install install-layer install-units clean
 
 all: layer
 
@@ -23,6 +26,13 @@ $(LAYER_OUT): $(LAYER_SRC)
 	  echo "      make layer VULKAN_INC=/tmp/vkh/include"; exit 1; }
 	@mkdir -p build
 	$(CC) $(CFLAGS) -I$(VULKAN_INC) -o $@ $< -ldl
+	@echo "built $@"
+
+sfenc: build/sfenc
+
+build/sfenc: native/sfenc.c
+	@mkdir -p build
+	$(CC) -O3 -Wall -Wextra $(SFENC_ARCH) -o $@ $< -lm -lpthread
 	@echo "built $@"
 
 # Vulkan headers missing? SteamOS and most distros ship them; otherwise:
@@ -54,8 +64,9 @@ install-layer: layer
 	install -m 644 $(MANIFEST) $(PREFIX)/layer/vrcap_layer.json
 	@echo "layer installed to $(PREFIX)/layer — see docs/install.md to register it"
 
-install-units:
+install-units: $(if $(filter Linux,$(shell uname -s)),sfenc,)
 	install -d $(PREFIX)/bin $(PREFIX)/config $(PREFIX)/server/web $(PREFIX)/systemd
+	if [ -f build/sfenc ]; then install -m 755 build/sfenc $(PREFIX)/bin/sfenc; fi
 	install -m 755 server/streamframe.py $(PREFIX)/server/streamframe.py
 	install -m 644 server/settings.py $(PREFIX)/server/settings.py
 	install -m 644 server/gaze.py $(PREFIX)/server/gaze.py

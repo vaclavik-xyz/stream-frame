@@ -12,8 +12,8 @@ browser share one clock, so "now - code" is the latency with nothing assumed.
 
 Two machines, for the real encoder and the real Wi-Fi (the clock offset is measured over HTTP):
 
-    headset$ python scripts/latency_bench.py --serve 60 --mediamtx ... --audio auto
-    laptop$  python scripts/latency_bench.py --connect http://<headset>:<port>
+    headset$ python scripts/latency_bench.py --serve 60 --host <its address> --mediamtx ... --audio auto
+    laptop$  python scripts/latency_bench.py --connect '<the whole URL the first one printed>'
 
 Needs `pip install playwright` and an installed Google Chrome (the bundled Chromium has no H.264).
 """
@@ -332,7 +332,8 @@ def view(a, url: str) -> dict:
         out[f"{kind}_jitter_ms"] = round((s["jb"] - b.get("jb", 0)) / n * 1000, 1) if n else None
         if kind == "video":
             out["decode_ms"] = round((s["dec"] - b.get("dec", 0)) / d * 1000, 1) if d else None
-            out["dropped"], out["freezes"], out["lost"] = s.get("dropped"), s.get("freeze"), s.get("lost")
+            for name, key in (("dropped", "dropped"), ("freezes", "freeze"), ("lost", "lost")):
+                out[name] = (s.get(key) or 0) - (b.get(key) or 0)
     return out
 
 
@@ -356,6 +357,10 @@ def main() -> int:
     a = ap.parse_args()
     if not a.connect and not a.mediamtx:
         ap.error("--mediamtx is required unless --connect is used")
+    if a.connect and "clock=" not in a.connect:
+        ap.error("--connect needs the whole URL --serve printed, ?clock= included")
+    if not a.connect and not os.access(a.mediamtx, os.X_OK):
+        ap.error(f"no MediaMTX at {a.mediamtx}")
     if a.serve:
         return serve(a)
     if a.connect:

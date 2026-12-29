@@ -454,6 +454,7 @@ def test_frames_are_stamped_with_the_clock_not_numbered():
     cmd = encoder(vs.Config(fps=60)).video_cmd(1440, 720, 0.0, 5004)
     assert "-r" not in cmd and after(cmd, "-framerate") == "60"
     assert "RTCTIME" in after(cmd, "-vf") and after(cmd, "-fps_mode") == "passthrough"
+    assert "n_forced*0.5" in after(cmd, "-force_key_frames")      # by the clock as well, not by count
 
 
 def test_sound_and_picture_count_from_the_same_moment():
@@ -532,18 +533,41 @@ def test_a_still_picture_is_repeated_slowly(ring_file):
     assert 4 <= len(proc.got) <= 9                                 # 39 full encodes of nothing before
 
 
-def test_a_ring_with_another_size_restarts_the_encoder(ring_file, monkeypatch):
+def test_a_ring_with_another_size_restarts_the_encoder(ring_file):
     path, _ = ring_file
-    enc_ring = {}
+    ring = vs.FrameRing(str(path))
+    assert ring.open()
+    enc, proc, out = vs.Encoder(vs.Config(fps=60), ring), PipeProc(), {}
+    enc._want.set()
+    worker = threading.Thread(target=lambda: out.update(rc=enc._feed(proc, 8 * 4 * 4)), daemon=True)
+    worker.start()
+    path.unlink()
+    write_ring(path, 16, 4)
+    worker.join(timeout=5)                    # nobody asked it to stop: it has to leave by itself
+    ended = not worker.is_alive()
+    enc._shutdown.set()
+    assert ended and out["rc"] == 0
 
-    def act():
-        path.unlink()
-        write_ring(path, 16, 4)
-        enc_ring["at"] = time.monotonic()
-        time.sleep(2.6)
 
-    _, enc, out = run_feeder(vs.Config(fps=60), path, act)
-    assert out["rc"] == 0
+@pytest.mark.parametrize("source", ["ring", "device"])
+def test_a_dead_muxer_ends_the_session(ring_file, tmp_path, source, monkeypatch):
+    """HLS, sound and recordings live there; without it only the live picture would be left."""
+    path, _ = ring_file
+    cfg = vs.Config(rtsp_url="", hls_dir=str(tmp_path / "hls"), nice=0, encoder="x264")
+    if source == "device":
+        cfg.source = f"v4l2:{path}"
+    enc = vs.Encoder(cfg, vs.FrameRing(str(path)))
+    monkeypatch.setattr(enc, "video_cmd", lambda *a: [
+        sys.executable, "-c", "import sys, time; sys.stdin.buffer.read(); time.sleep(60)"])
+    monkeypatch.setattr(enc, "mux_cmd", lambda *a: [sys.executable, "-c", "raise SystemExit(3)"])
+    enc.ensure()
+    for _ in range(120):
+        time.sleep(0.1)
+        if enc.sessions >= 2:
+            break
+    sessions, error = enc.sessions, enc.last_error
+    enc.shutdown()
+    assert sessions >= 2 and "muxer exited" in error
 
 
 def test_audio_input_accepts_a_test_tone():
@@ -954,6 +978,78 @@ def test_the_page_itself_may(server):
                                  headers={"Origin": base, "Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=5) as r:
         assert r.status == 200
+
+
+def test_a_borrowed_domain_name_gets_nothing(server):
+    """DNS rebinding: evil.example pointed at the headset would count as its own origin."""
+    base, _, _ = server
+    for host in ("evil.example", "evil.example:8101", "192.168.0.10.evil.example"):
+        assert get(base + "/api/hotspot", headers={"Host": host})[0] == 403, host
+    assert get(base + "/api/settings", method="POST",
+               headers={"Host": "evil.example", "Origin": "http://evil.example"})[0] == 403
+
+
+def test_our_own_names_and_addresses_work(server):
+    base, cfg, _ = server
+    for host in ("192.168.0.10:8101", "10.35.78.1:8101", "100.64.0.1:8101", "[fd7a:115c::1]:8101",
+                 "frame", "frame:8101", "frame.local:8101", "frame.tail1234.ts.net", "localhost"):
+        assert get(base + "/healthz", headers={"Host": host})[0] == 200, host
+    assert get(base + "/healthz", headers={"Host": "tv.example.cz"})[0] == 403
+    cfg.allow_host = "tv.example.cz"
+    assert get(base + "/healthz", headers={"Host": "tv.example.cz"})[0] == 200
+
+
+# --------------------------------------------------------------- hardware encoder
+
+
+def fake_helper(tmp_path, code):
+    path = tmp_path / "sfenc"
+    path.write_text(f"#!/bin/sh\n{code}\n")
+    path.chmod(0o755)
+    return str(path)
+
+
+def test_hardware_is_used_only_where_it_can_do_the_job(monkeypatch):
+    monkeypatch.setattr(vs, "find_sfenc", lambda: "/x/sfenc")
+    assert encoder(vs.Config()).hw_binary() == "/x/sfenc"
+    assert encoder(vs.Config(encoder="x264")).hw_binary() is None
+    assert encoder(vs.Config(vf="scale=640:360")).hw_binary() is None
+    assert encoder(vs.Config(source="v4l2:/dev/video99")).hw_binary() is None
+    monkeypatch.setattr(vs, "find_sfenc", lambda: "")
+    assert encoder(vs.Config()).hw_binary() is None
+
+
+def test_hw_cmd_carries_the_settings():
+    cmd = encoder(vs.Config(bitrate="8M", fps=72, layout="mono-round")).hw_cmd("/x/sfenc", 12.5, 5004)
+    assert after(cmd, "--bitrate") == str(8 * 1024 * 1024) and after(cmd, "--fps") == "72"
+    assert after(cmd, "--layout") == "mono-round" and after(cmd, "--rtp") == "5004"
+
+
+def test_a_hardware_encoder_that_fails_hands_over_to_x264(ring_file, tmp_path, monkeypatch):
+    path, _ = ring_file
+    helper = fake_helper(tmp_path, "exit 1")
+    monkeypatch.setattr(vs, "find_sfenc", lambda: helper)
+    enc = vs.Encoder(vs.Config(rtsp_url="", hls_dir=str(tmp_path / "hls"), nice=0, shm=str(path)),
+                     vs.FrameRing(str(path)))
+    monkeypatch.setattr(enc, "video_cmd", lambda *a: [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"])
+    monkeypatch.setattr(enc, "mux_cmd", lambda *a: [sys.executable, "-c", "import time; time.sleep(60)"])
+    enc.ensure()
+    for _ in range(100):
+        time.sleep(0.1)
+        if enc.alive() and enc._encoder_name == "x264":
+            break
+    name, alive = enc._encoder_name, enc.alive()
+    enc.shutdown()
+    assert (name, alive) == ("x264", True)
+
+
+def test_encoder_report_is_read_from_its_end(tmp_path, monkeypatch):
+    enc = encoder(vs.Config())
+    report = tmp_path / "progress"
+    monkeypatch.setattr(enc, "_progress_path", lambda: str(report))
+    assert enc.encoder_fps() == 0.0
+    report.write_text("frame=1\nfps=12.0\n" * 5000 + "frame=900\nfps=59.8\nprogress=continue\n")
+    assert enc.encoder_fps() == 59.8 and enc._progress("frame") == 900
 
 
 # --------------------------------------------------------------- webrtc handshake
