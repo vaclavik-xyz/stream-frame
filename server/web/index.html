@@ -466,9 +466,9 @@
       // connected is not the same as watching: only a decoded frame proves this browser can play it
       const frames = async () => { let n = 0; (await pc.getStats()).forEach((r) => {
         if (r.type === "inbound-rtp" && r.kind === "video") n = r.framesDecoded || 0; }); return n; };
-      const idle = !(status && status.fps > 5);           // nothing is being rendered, so nothing can arrive
+      // the server repeats the last picture ten times a second, so one arrives even in an idle headset
       for (const end = Date.now() + 5000; !(await frames());) {
-        if (Date.now() > end) { if (idle) break; throw new Error("connected, but no picture arrived"); }
+        if (Date.now() > end) throw new Error("connected, but no picture arrived");
         await sleep(50);
       }
       return s;
@@ -576,7 +576,7 @@
       net.via = (remote && (remote.address || remote.ip)) || net.via;
     }
     if (!video) {
-      if (Date.now() - net.seen > 3000 && status && status.fps > 5) { net.seen = Date.now(); reconnect("connected but no picture"); }
+      if (Date.now() - net.seen > 3000 && status && status.encoder) { net.seen = Date.now(); reconnect("connected but no picture"); }
       return;
     }
     const last = net.last; net.last = video;
@@ -590,7 +590,7 @@
       // the pieces a page can measure, plus what it cannot: picking the frame up and putting it on the
       // screen. scripts/latency_bench.py reads the true number out of the picture; the rest came to 38 ms.
       net.ms = encode + (net.rtt || 0) / 2 + net.jitter + decode + 38;
-    } else if (Date.now() - net.seen > 3000 && status && status.fps > 5) {
+    } else if (Date.now() - net.seen > 3000 && status && status.encoder) {
       net.seen = Date.now();
       reconnect("connected but no picture");
     }

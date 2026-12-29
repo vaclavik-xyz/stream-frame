@@ -1008,6 +1008,29 @@ def test_the_installer_sets_the_variable_the_layer_waits_for():
     assert f"Environment={off}={value}\n" in (ROOT / "scripts" / "capture-off.sh").read_text()
 
 
+def test_the_publisher_outlives_the_encoder(monkeypatch):
+    made = []
+
+    class Push:
+        def __init__(self, url, audio, log):
+            self.audio, self.closed = audio, False
+            made.append(self)
+
+        def start(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(vs.rtsp_push, "Publisher", Push)
+    enc = encoder(vs.Config())
+    first = enc._publisher(True)
+    assert enc._publisher(True) is first and not first.closed      # next encoder, same connection
+    assert enc._publisher(False) is not first and first.closed     # another set of tracks
+    enc._close_push()
+    assert made[-1].closed and enc._push is None
+
+
 # --------------------------------------------------------------- hardware encoder
 
 

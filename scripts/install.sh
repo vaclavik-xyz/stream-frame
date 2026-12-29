@@ -98,6 +98,14 @@ Environment=STREAMFRAME_CAP_SHM=/streamframe_frames
 EOF
 fi
 
+# a kill switch written by an older capture-off.sh uses the old name; it has to stay a kill switch
+OFF="$DROPIN/99-streamframe-off.conf"
+if [[ -f "$OFF" ]] && ! grep -q '=STREAMFRAME_CAP_OFF=1' "$OFF"; then
+  if [[ $DRY -eq 1 ]]; then echo "  + add STREAMFRAME_CAP_OFF=1 to $OFF"
+  else echo 'Environment=STREAMFRAME_CAP_OFF=1' >> "$OFF"; fi
+fi
+[[ -f "$OFF" ]] && echo "  ! capture is switched off by $OFF — remove that file to see a picture"
+
 if [[ $WITH_MEDIAMTX -eq 1 ]]; then
   say "fetching MediaMTX (RTSP/WebRTC fan-out)"
   case "$(uname -m)" in

@@ -1125,11 +1125,10 @@ class Runtime:
                     continue                          # not up yet is not the same as gone again
                 return False, self.enc.last_error or "the encoder stopped right after the change"
             if self.enc.frames > last:
+                # not "twice in a row": the hardware helper reports once a second, we look five times
                 rising, last = rising + 1, self.enc.frames
                 if rising >= 2:
                     return True, ""
-            else:
-                rising = 0
         return (True, "") if self.enc.alive() else (False, "the encoder did not start")
 
 
