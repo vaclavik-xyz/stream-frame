@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import struct
@@ -1061,6 +1062,36 @@ def test_a_failed_sound_source_comes_back_by_itself(ring_file, tmp_path, monkeyp
     loud = until(lambda: enc.alive() and enc._sound)
     enc.shutdown()
     assert silent and undisturbed and loud
+
+
+def test_a_stop_forgets_that_the_sound_had_failed(ring_file, tmp_path, monkeypatch):
+    path, _ = ring_file
+    enc = vs.Encoder(vs.Config(rtsp_url="", hls_dir=str(tmp_path / "hls"), nice=0, encoder="x264", audio="x"),
+                     vs.FrameRing(str(path)))
+    monkeypatch.setattr(vs, "resolve_audio", lambda c: "spk.monitor")
+    monkeypatch.setattr(enc, "video_cmd", lambda *a: [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"])
+    monkeypatch.setattr(enc, "mux_cmd", lambda *a: [sys.executable, "-c", "import time; time.sleep(60)"])
+    enc._mute_until = time.monotonic() + 900
+    seen = []
+    for _ in range(2):
+        before = enc.sessions
+        enc.ensure()
+        for _ in range(60):
+            time.sleep(0.1)
+            if enc.alive() and enc.frames > 1:
+                break
+        seen.append((enc._sound, enc.sessions - before))
+        enc.stop(wait=5)
+        time.sleep(0.2)
+    enc.shutdown()
+    assert seen == [(False, 1), (True, 1)]
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not in PATH")
+def test_sound_works_asks_the_real_ffmpeg():
+    assert vs.sound_works(vs.Config(audio="lavfi:sine=frequency=440")) is True
+    assert vs.sound_works(vs.Config(audio="lavfi:no_such_source")) is False
+    assert vs.sound_works(vs.Config(audio="off")) is False
 
 
 # --------------------------------------------------------------- hardware encoder

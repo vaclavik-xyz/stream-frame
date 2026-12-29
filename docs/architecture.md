@@ -131,7 +131,8 @@ of about one `hls_time`, and labelled `source: "segment"` so nobody mistakes it 
   seconds, token or no token.
 * **Recovery hooks.** A compositor restart replaces the ring inode: whoever reads the ring notices and
   reopens it, or starts over if the size changed. A muxer that dies ends the session and both processes
-  start again. If it died of its sound input, the next minute runs without sound.
+  start again. If it died of its sound input, the picture goes on without it; the source is tried
+  on the side after a minute, then at growing intervals, and the encoder restarts once when it works.
 * **One daemon per machine.** A lock file prevents two instances from fighting over the same playlist;
   SIGTERM stops ffmpeg first and only then the HTTP server, off the `serve_forever()` thread.
 
