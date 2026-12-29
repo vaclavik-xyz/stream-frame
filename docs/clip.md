@@ -6,7 +6,7 @@ afterwards.
 
 ## How it works
 
-ffmpeg already writes the stream as two-second HLS segments (`live0.ts`, `live1.ts`, …) and deletes them as
+ffmpeg already writes the stream as one-second HLS segments (`live0.ts`, `live1.ts`, …) and deletes them as
 the playlist window rolls on, so only about twenty seconds exist for the player. A small keeper thread
 hardlinks every segment aside into `<hls_dir>/recent/` before ffmpeg can unlink it, and prunes by age
 against `--clip-window` (default 90 s). Hardlinks keep the inode alive without copying a byte, and they

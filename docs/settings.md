@@ -10,15 +10,15 @@ and it is built so that a mistake costs a second of picture, never a dead stream
 | `bitrate` | 1M – 12M | encoder |
 | `fps` | 15 – 120 | encoder |
 | `layout` | `mono-flat`, `mono-flat-right`, `mono-round`, `passthrough`, `stereo` | encoder |
-| `threads` | 0 – 8 (0 = whatever x264 picks) | encoder |
+| `threads` | 0 – 8 (0 = whatever x264 picks; the video chip ignores it) | encoder |
 | `nice` | 0 – 19 | encoder |
 | `adapt` | on / off | encoder |
 | `record` | on / off | encoder |
 | `record_time` | 30 – 3600 s | encoder |
 | `gaze` | on / off | the eye reader only |
 
-Everything except `gaze` lives in the ffmpeg command line, so it costs a restart: the picture blinks
-for a second, WebRTC has to reconnect, the open MP4 chunk is closed properly and a new one starts.
+Everything except `gaze` lives in the encoder's command line, so it costs a restart: the picture blinks,
+live viewers stay connected, the open MP4 chunk is closed properly and a new one starts.
 `gaze` only starts or stops the reader, so the picture never notices.
 
 ## What a change does, in order

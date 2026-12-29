@@ -20,22 +20,27 @@ SteamVR-style compositor that presents through Vulkan, because it hooks `vkQueue
 reading the display.
 
 ```
-headset ──▶ vrcompositor ──▶ [libvrcap.so] ──▶ /dev/shm ring ──▶ ffmpeg ──┬─▶ HLS   (~6 s, AirPlay, any browser)
-                                                                          ├─▶ RTSP ─▶ MediaMTX ─▶ WebRTC (<1 s, mpv/VLC/Deck)
-                                                                          └─▶ MP4   (optional recording, no extra encode)
+headset ──▶ vrcompositor ──▶ [libvrcap.so] ──▶ /dev/shm ring ──▶ encoder ──┬─▶ RTP ─▶ MediaMTX ─▶ WebRTC (~55 ms, any browser)
+                                                            (video chip    │                   └▶ RTSP   (mpv/VLC)
+                                                             or x264)      └─▶ muxer + sound ─▶ HLS (2-3 s), MP4 recording
 ```
 
-## Why two paths instead of one
+## Live by default, delayed as a fallback
 
-| | HLS | RTSP → WebRTC |
+| | WebRTC | HLS |
 |---|---|---|
-| latency | ~6 s | ~0.3–0.8 s |
-| survives wifi hiccups | yes, buffers through them | no, it drops |
-| AirPlay / iPhone / Smart TV | native | needs a player |
-| Steam Deck | browser tab | mpv/VLC fullscreen |
+| delay, headset to a laptop over Wi-Fi | **53 ms** (median, sound on) | 2.0 s |
+| delay through a Tailscale relay | 144 ms | not measured |
+| who gets it | everybody: phone, iPhone, computer, TV browser | whoever WebRTC cannot reach, or `#hls` |
+| AirPlay | no | yes |
 
-You cannot get both out of one protocol, so the encoder produces both. That is the whole design idea:
-`-f tee` on a single x264 encode, so the second path costs no extra CPU (about 1.2 cores at 720p60).
+The page shows which one you are on, how late the picture is and which way it travels. If live video does
+not get through it says why, plays the delayed stream and keeps trying to get back.
+
+On the Steam Frame the video chip does the encoding: about 0.27 CPU cores for the whole pipeline at
+720p60 against 1.45 with x264, which remains the automatic fallback. One encode feeds every output.
+The numbers come from `scripts/latency_bench.py`, which reads a clock out of the picture itself; see
+[docs/latency.md](docs/latency.md).
 
 ## Features
 
@@ -47,9 +52,11 @@ You cannot get both out of one protocol, so the encoder produces both. That is t
   segment numbering preserved so players do not see a discontinuity.
 - **Flat picture for a TV.** The left eye's fish-eye image is unwarped to 16:9 (`mono-flat`), because a
   side-by-side stereo frame on a TV is useless. Stereo and square layouts are one flag away.
-- **Self-healing on both ends.** The page watches its own clock, falls back from HLS to WebRTC when HLS
-  cannot start, and beacons what happened to the server log; the daemon re-opens the capture ring when
-  the compositor restarts and re-runs the encoder when MediaMTX loses the RTSP branch.
+- **Self-healing on both ends.** The page reconnects by itself and returns from HLS to live video when it
+  can; the daemon re-opens the capture ring when the compositor restarts, reconnects to MediaMTX, and
+  keeps viewers connected while an encoder is replaced (a 0.3 s freeze).
+- **Takes the shortest way.** Wi-Fi, hotspot and USB addresses are tried before a tailnet, and a viewer
+  whose picture goes through a relay on the internet is told so and how to avoid it.
 - **Optional sound, on every path.** `--audio auto` muxes the system audio (PipeWire/Pulse monitor of
   the sink the headset plays into) into both paths: AAC for HLS, and a second Opus encode of the same
   tap for RTSP, because WebRTC forwards Opus and nothing else. The page starts muted (browsers refuse
@@ -84,7 +91,7 @@ You cannot get both out of one protocol, so the encoder produces both. That is t
   if the compositor is producing full-rate frames while the encoder cannot keep up, the daemon lowers the
   bitrate once or twice instead of stuttering forever (`--adapt`, ring mode only).
 - **Token auth** for the HTTP side when the port is not private (see [docs/troubleshooting.md](docs/troubleshooting.md#turning-on-token); MediaMTX's own ports are not covered).
-- **Tests without hardware.** 129 unit tests for the ring parser, eye-record parser, command builder,
+- **Tests without hardware.** More than 170 tests for the ring parser, eye-record parser, command builder,
   segment numbering, HTTP routes, Range requests, event streaming, settings validation and rollback, and
   shutdown behaviour — plus an end-to-end test that fills the ring the way the layer does and checks that
   a playable segment comes out of ffmpeg. `pytest` needs no GPU and no headset.
@@ -118,7 +125,7 @@ Put the headset on, then:
 
 - phone / TV / desktop browser: `http://<host>:8101/`
 - lowest latency (mpv, VLC): `rtsp://<host>:8554/vr` — `mpv --no-cache rtsp://<host>:8554/vr`
-- browser WebRTC (WHEP): `http://<host>:8889/vr`
+- any browser, live: `http://<host>:8101/` (WHEP endpoint for other players: `http://<host>:8101/whep`)
 
 Details, manual install, environment variables: [docs/install.md](docs/install.md).
 
@@ -133,7 +140,7 @@ locally: poking the panel in dev cannot restart the stream someone is watching.
 
 | route | what |
 |---|---|
-| `/` | player page: WebRTC (WHEP) first, HLS on iOS or `?hls`, stats with `t`, fullscreen with `f` |
+| `/` | player page: WebRTC on every device, HLS as fallback or with `#hls`, stats with `t`, fullscreen with `f` |
 | `/live.m3u8`, `/liveN.ts` | HLS playlist and segments (segments honour single `Range` requests) |
 | `/status` | JSON: capture fps, encoder state, restarts, bitrate, layout, viewers, gaze rate and age |
 | `/healthz` | `{"ok":true,"version":"0.1.0"}` while the daemon lives |
@@ -160,7 +167,7 @@ curl -s http://<host>:8101/status | python3 -m json.tool
 --layout mono-flat|mono-round|stereo|mono-flat-right   what to send to the TV (default mono-flat)
 --vf "<ffmpeg filter>"                                bypass the presets entirely
 --bitrate 4M          --fps 60          --preset ultrafast
---hls-time 2          --hls-window 8    --idle 120
+--hls-time 1          --hls-window 16   --idle 120   --encoder auto|x264
 --rtsp-url rtsp://127.0.0.1:8554/vr    ('' = HLS only)
 --audio auto                                   mux system audio (AAC + Opus; default: off)
 --version                                      print the version and exit
@@ -204,7 +211,7 @@ what this project deliberately is not: [docs/prior-art.md](docs/prior-art.md).
 - **The hotspot is SteamOS's, not ours.** We read `/var/run/softap_hostapd.conf` and the live interface;
   we never start or reconfigure the AP. On this hardware it transmits on 6 GHz only, so Wi-Fi 5 devices
   (older phones, a Steam Deck LCD) cannot see it at all — see [docs/hotspot.md](docs/hotspot.md).
-- **HLS is the stable path, WebRTC is the fast one.** They fail independently, on purpose.
+- **Live video needs a direct UDP or TCP path to port 8189.** Without one the page falls back to HLS.
 - **Recording is chunked and blunt.** No transcoding, no trimming, no thumbnails: one `-c copy` MP4 per
   `--record-time` seconds, and a hard kill loses the chunk that was open. It also costs I/O on the same
   eMMC the game is loading from.
@@ -214,15 +221,15 @@ what this project deliberately is not: [docs/prior-art.md](docs/prior-art.md).
 On a Steam Deck, `scripts/deck-stream.sh` picks the route that fits the session you are already in:
 
 ```bash
-deck-stream.sh start    # Game Mode: Steam browser + HLS. Desktop: fullscreen mpv + RTSP
+deck-stream.sh start    # Game Mode: Steam browser. Desktop: fullscreen mpv + RTSP
 deck-stream.sh status   # session, route, readers
 deck-stream.sh stop     # stop mpv; in Game Mode close the browser with B
 ```
 
-| | browser (HLS) | mpv (RTSP) |
+| | browser | mpv (RTSP) |
 | --- | --- | --- |
 | stays in Game Mode | yes | no, switches to the desktop |
-| latency | ~4-6 s (2 s segments, 8-segment window) | under 1 s |
+| latency | live if Steam's browser plays WebRTC (not re-tested on the Deck yet), else ~3 s | under 1 s |
 | CPU on the Deck | ~75 % of one core (CEF) | ~25 %, hardware decoded |
 | picture | identical — one ffmpeg encodes once and tees the same H.264 to both | |
 | sound | AAC 128k, starts muted, tap to unmute | Opus 96k |

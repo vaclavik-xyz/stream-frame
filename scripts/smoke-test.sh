@@ -87,7 +87,7 @@ elif command -v ffprobe >/dev/null 2>&1; then
 else
   note "MediaMTX API not reachable from here — skipping the RTSP check"
 fi
-note "low latency: rtsp://${HOST}:8554/vr   browser: http://${HOST}:8889/vr"
+note "live: http://${HOST}:${PORT}/   mpv/VLC: rtsp://${HOST}:8554/vr"
 
 echo
 if [[ $fails -eq 0 ]]; then
