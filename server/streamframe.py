@@ -586,7 +586,10 @@ class Encoder:
         return self.quality.bitrate(wanted) if self.cfg.adapt else wanted
 
     def follow_quality(self) -> None:
-        """Bring the running encoder to the bitrate the connections can take."""
+        """Bring the running encoder to the bitrate the connections can take.
+
+        For x264 this restarts the session, so it must not be called from the session's own thread.
+        """
         target = self.target_bitrate()
         if not self.live_bitrate or not self.alive() or abs(target - self.live_bitrate) < 0.03 * self.live_bitrate:
             return
@@ -599,10 +602,10 @@ class Encoder:
             except (OSError, ValueError):
                 pass                                  # it is on its way out; the next one starts right
         elif (time.monotonic() - self._restarted_at > (2.5 if target < self.live_bitrate else 10)
-              and not 0.75 < target / self.live_bitrate < 1.33):
+              and (not 0.75 < target / self.live_bitrate < 1.33 or target == mem_suffix(self.cfg.bitrate))):
             # x264 cannot change its mind while running; a restart is a 0.3 s freeze, so only for a real change
             self._restarted_at = time.monotonic()
-            log(f"bitrate {fmt_size(self.live_bitrate)} -> {fmt_size(target)} ({self.quality.reason or 'recovered'})")
+            log(f"bitrate {fmt_size(self.live_bitrate)} -> {fmt_size(target)} ({self.quality.note() or 'recovered'})")
             self.restart()
 
     def hw_binary(self) -> str | None:
@@ -817,6 +820,7 @@ class Encoder:
             if self.ring.stale():
                 self.ring.open()
             self.frames = before + int(self._progress("frame"))
+            self.follow_quality()
         return self._watch(proc, tick)
 
     def _watch(self, proc: subprocess.Popen, tick) -> int:
@@ -830,7 +834,6 @@ class Encoder:
             if self._sound_is_due():
                 break
             tick()
-            self.follow_quality()
             time.sleep(0.1)
         asked = proc.poll() is None
         if asked:
@@ -1059,7 +1062,7 @@ class Encoder:
             "encode_ms": self.encode_ms() if self.alive() else None,
             "encoder_name": self._encoder_name,
             "bitrate_now": fmt_size(self.live_bitrate) if self.alive() and self.live_bitrate else "",
-            "quality_note": self.quality.reason if self.cfg.adapt else "",
+            "quality_note": self.quality.note() if self.cfg.adapt else "",
             "publishing": bool(self._push and self._push.connected),
             "sound": self._sound,
             "hls_time": self.cfg.hls_time,
@@ -1929,7 +1932,7 @@ def clear_hls(cfg: Config) -> None:
 def watchdog(cfg: Config, enc: Encoder, ring: FrameRing) -> None:
     """Idle stop, bitrate adaptation, recording limit. Never raises out of the loop."""
     ticks = 0
-    slow, downgrades = 0, 0
+    slow = 0
     mark = (0.0, 0, 0, -1)                      # clock, ring sequence, frames encoded, session
     while True:
         time.sleep(5)
@@ -1947,8 +1950,7 @@ def watchdog(cfg: Config, enc: Encoder, ring: FrameRing) -> None:
             mark = seen
             starving = src > 0.9 * cfg.fps and got < 0.85 * cfg.fps
             slow = slow + 1 if starving else 0
-            if slow >= 3 and downgrades < 2 and enc.uptime() > 20:
-                downgrades += 1
+            if slow >= 3 and enc.uptime() > 20:
                 slow = 0
                 log(f"encoder cannot keep up ({got:.0f} of {cfg.fps} fps), lowering the bitrate")
                 enc.quality.too_slow()

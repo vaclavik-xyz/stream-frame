@@ -1137,6 +1137,17 @@ def test_a_running_hardware_encoder_is_told_without_a_restart():
     assert re.fullmatch(rb"bitrate \d+\n", said) and int(said.split()[1]) == enc.live_bitrate < 7_200_000
 
 
+def test_x264_returns_all_the_way(monkeypatch):
+    """The last step up is a small one; skipping it left the encoder at 85 % with nothing to show for it."""
+    enc = encoder(vs.Config(bitrate="10M"))
+    restarted = []
+    monkeypatch.setattr(enc, "alive", lambda: True)
+    monkeypatch.setattr(enc, "restart", lambda: restarted.append(1))
+    enc._encoder_name, enc.live_bitrate, enc._restarted_at = "x264", int(vs.mem_suffix("10M") * 0.85), -100.0
+    enc.follow_quality()
+    assert restarted
+
+
 def test_adapt_off_means_off():
     enc = encoder(vs.Config(bitrate="10M", adapt=False))
     enc.quality.report("a", {"loss": 0.5})

@@ -377,6 +377,7 @@
   let mode = wantHls || !canRtc ? "hls" : "webrtc";
 
   let lastTime = -1, lastMove = Date.now(), restarts = 0, restarting = false;
+  let calmRtt = null;                        // the round trip when nothing is queueing
   let status = null, live = null, slowWhy = "", route = null;
   const net = { ms: null, rtt: null, jitter: null, via: "", lost: 0 };
 
@@ -501,6 +502,7 @@
   function adopt(s) {
     if (mode === "hls") { try { v.pause(); } catch (e) {} v.removeAttribute("src"); }
     mode = "webrtc"; live = s; slowWhy = ""; net.last = null; net.seen = Date.now();
+    net.rtt = calmRtt = null; net.via = "";             // what was normal on the old route says nothing here
     v.srcObject = s.stream;
     if (s.sink) { s.sink.srcObject = null; s.sink = null; }
     v.play().catch((e) => { if (e.name === "NotAllowedError") say("tap the video to start"); });
@@ -587,8 +589,8 @@
     if (!pair) all.forEach((r) => { if (r.type === "candidate-pair" && r.nominated && r.state === "succeeded") pair = r; });
     if (pair) {
       net.rtt = pair.currentRoundTripTime != null ? pair.currentRoundTripTime * 1000 : net.rtt;
-      const remote = all.get(pair.remoteCandidateId);
-      net.via = (remote && (remote.address || remote.ip)) || net.via;
+      const remote = all.get(pair.remoteCandidateId), via = (remote && (remote.address || remote.ip)) || net.via;
+      if (via !== net.via) { net.via = via; calmRtt = null; }
     }
     if (!video) {
       if (Date.now() - net.seen > 3000 && status && status.encoder) { net.seen = Date.now(); reconnect("connected but no picture"); }
@@ -608,10 +610,10 @@
     } else if (last && video.packetsReceived > last.packetsReceived + 20 && Date.now() - net.seen < 7000) {
       // packets come through but no whole picture: the link is choked, not dead. A lower bitrate is on
       // its way and brings a keyframe; reconnecting would only take longer.
-      tellQuality({ freezes: 1 });
+      if (!document.hidden) tellQuality({ freezes: 1 });
     } else if (Date.now() - net.seen > 3000 && status && status.encoder) {
       net.seen = Date.now();
-      tellQuality({ freezes: 1 });                      // a picture that died says more than any statistic
+      if (!document.hidden) tellQuality({ freezes: 1 });  // a picture that died says more than any statistic
       reconnect("connected but no picture");
     }
   }, 1000);
@@ -619,7 +621,7 @@
   // ---------------------------------------------------------------- what this connection can take
   // Every second the headset hears how the last one went and picks a bitrate that fits.
   const viewerId = Math.random().toString(36).slice(2, 10);
-  let judged = null, calmRtt = null;
+  let judged = null;
   const tellQuality = (report) => fetch(qs("api/quality"), { method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ id: viewerId, ...report }) }).catch(() => {});
   setInterval(() => {
@@ -1063,17 +1065,19 @@
     const list = ((route && route.addresses) || []).filter((a) => a.address.includes("."));
     const hit = list.find((a) => a.kind === kind) || (kind === "lan" ? list.find((a) => a.kind === "usb") : null);
     const host = hit ? hit.address : kind === "lan" ? location.hostname : null;
-    return host ? qs("http://" + host + (location.port ? ":" + location.port : "") + "/") : null;
+    // the daemon's own port: this page may have come through a proxy or a forwarded one
+    const port = (shareInfo && shareInfo.port) || location.port;
+    return host ? qs("http://" + host + (port ? ":" + port : "") + "/") : null;
   }
 
   async function openShare(way) {
     const box = document.getElementById("qrbox");
+    if (!box.classList.contains("on")) padSel = -1;    // the selection starts over inside the card
     const $ = (id) => document.getElementById(id);
     box.classList.add("on");
     box.setAttribute("aria-hidden", "false");
-    if (!shareInfo || !("available" in shareInfo)) {
-      shareInfo = await fetch(qs("api/hotspot")).then((r) => (r.ok ? r.json() : {})).catch(() => ({}));
-    }
+    // asked every time: a hotspot comes and goes, and an old code would lead nowhere
+    shareInfo = await fetch(qs("api/hotspot")).then((r) => (r.ok ? r.json() : null)).catch(() => null) || shareInfo || {};
     if (!route) await refreshRoute();
     const ap = !!shareInfo.available;
     const hotspot = ap && way === "ap";
@@ -1093,8 +1097,8 @@
     url.hidden = !drawQr(url, address);
     $("step-url").hidden = !hotspot;
     // what to type where there is no camera, such as on a television
-    const lines = [address.replace(/[?&]token=.*/, "")];
-    if (!hotspot && shareInfo.mdns) lines.push(shareInfo.mdns);
+    const lines = [address];
+    if (!hotspot && shareInfo.mdns) lines.push(qs(shareInfo.mdns));
     if (hotspot) lines.push("password " + shareInfo.password, (shareInfo.hidden ? "hidden network" : shareInfo.ssid) + " · no internet");
     $("qr-meta").textContent = lines.join("\n");
   }
@@ -1103,6 +1107,7 @@
   document.getElementById("phone").addEventListener("click", () => openShare("lan"));
 
   function closeShare() {
+    padSel = -1; padPaint();
     const box = document.getElementById("qrbox");
     box.classList.remove("on");
     box.setAttribute("aria-hidden", "true");
@@ -1249,11 +1254,14 @@
 
   // While the settings panel is open the same d-pad walks its fields instead of the toolbar:
   // a panel you can open with Y but cannot touch is worse than no shortcut at all.
-  const barButtons = () => Array.from(document.querySelectorAll("#bar button"));
-  const padList = () => panel.classList.contains("on")
+  const shown = (el) => !el.disabled && el.offsetParent !== null;
+  const barButtons = () => Array.from(document.querySelectorAll("#bar button")).filter(shown);
+  const padList = () => document.getElementById("qrbox").classList.contains("on")
+    ? Array.from(document.querySelectorAll("#qrbox button")).filter(shown)
+    : panel.classList.contains("on")
     ? Array.from(document.querySelectorAll(
         "#panel-body input, #panel-body select, #panel-body button, #panel-apply, #panel-close"))
-        .filter((el) => !el.disabled && el.offsetParent !== null)
+        .filter(shown)
     : barButtons();
   function padPaint() {
     document.querySelectorAll(".padsel").forEach((el) => el.classList.remove("padsel"));
@@ -1371,7 +1379,7 @@
     if (e.key === "ArrowUp") { e.preventDefault(); nudgeVolume(+0.05); }
     if (e.key === "ArrowDown") { e.preventDefault(); nudgeVolume(-0.05); }
     if (e.key === "Enter" && padSel >= 0) {
-      const target = document.querySelectorAll("#bar button")[padSel];
+      const target = barButtons()[padSel];
       if (target) { e.preventDefault(); target.click(); setChromeHidden(false); }
     }
     if (e.key === "Escape") {

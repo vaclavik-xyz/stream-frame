@@ -22,7 +22,9 @@ class Quality:
     def __init__(self, clock=time.monotonic):
         self._clock, self._lock = clock, threading.Lock()
         self._seen: dict[str, tuple[float, bool]] = {}
-        self._factor = 1.0          # share of the wanted bitrate in use
+        self._factor = 1.0          # share of the wanted bitrate the connections take
+        self._cpu = 1.0             # share the encoder manages; good connections cannot raise it
+        self._low = 0.02            # share that corresponds to FLOOR
         self._wall: tuple[float, float] | None = None      # (factor that failed, when)
         self._cut_at = self._raised_at = float("-inf")
         self.reason = ""
@@ -30,7 +32,7 @@ class Quality:
     def reset(self) -> None:
         with self._lock:
             self._seen.clear()
-            self._factor, self._wall, self.reason = 1.0, None, ""
+            self._factor, self._cpu, self._wall, self.reason = 1.0, 1.0, None, ""
             self._cut_at = self._raised_at = float("-inf")
 
     @staticmethod
@@ -63,9 +65,9 @@ class Quality:
                 self._raise(now)
 
     def too_slow(self) -> None:
-        """The encoder itself cannot keep up."""
+        """The encoder itself cannot keep up. Stays until the stream stops: nothing says it got better."""
         with self._lock:
-            self._cut(self._clock(), "busy processor")
+            self._cpu = max(0.45, self._cpu * 0.67)
 
     def _cut(self, now: float, reason: str, share: float = 0.67) -> None:
         if now - self._cut_at < HOLD:
@@ -73,7 +75,7 @@ class Quality:
         # the level that failed is where the trouble began, not where the last of several cuts found us
         if self._wall is None or now - self._cut_at > ONE_TROUBLE:
             self._wall = (self._factor, now)
-        self._factor, self._cut_at, self._raised_at, self.reason = max(0.02, self._factor * share), now, now, reason
+        self._factor, self._cut_at, self._raised_at, self.reason = max(self._low, self._factor * share), now, now, reason
 
     def _raise(self, now: float) -> None:
         if now - self._raised_at < STEP_UP:
@@ -89,9 +91,15 @@ class Quality:
     def bitrate(self, wanted: int) -> int:
         """Bits per second to use when the viewer asked for `wanted`."""
         with self._lock:
-            now = self._clock()
+            now, self._low = self._clock(), min(1.0, FLOOR / wanted)
             if self._factor < 1.0 and self._seen and all(now - t > FORGET_VIEWER for t, _ in self._seen.values()):
                 # the viewer who needed this is gone; the next one starts fresh
                 self._seen.clear()
                 self._factor, self._wall, self.reason = 1.0, None, ""
-            return wanted if self._factor >= 1.0 else max(min(FLOOR, wanted), int(wanted * self._factor))
+            share = min(self._factor, self._cpu)
+            return wanted if share >= 1.0 else max(min(FLOOR, wanted), int(wanted * share))
+
+    def note(self) -> str:
+        """Why the quality is lowered, "" when it is not."""
+        with self._lock:
+            return self.reason or ("busy processor" if self._cpu < 1.0 else "")

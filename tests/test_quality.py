@@ -83,3 +83,26 @@ def test_the_weakest_viewer_decides_and_leaves_no_trace_when_gone():
 def test_every_kind_of_trouble_counts_and_nonsense_does_not():
     assert all(quality.Quality.is_bad(r) for r in ({"loss": 0.05}, {"freezes": 1}, {"queue_ms": 400}))
     assert not any(quality.Quality.is_bad(r) for r in (GOOD, {}, {"loss": "x"}, {"loss": True}, {"loss": None}))
+
+
+def test_after_a_long_bad_spell_the_first_good_seconds_show():
+    b = Bench()
+    b.q.bitrate(4_000_000)
+    for _ in range(60):
+        b.now += 2
+        b.q.report("a", BAD)
+    assert b.q.bitrate(4_000_000) == quality.FLOOR
+    for _ in range(8):
+        b.now += 2
+        b.q.report("a", GOOD)
+    assert b.q.bitrate(4_000_000) > 1.3 * quality.FLOOR
+
+
+def test_a_good_connection_does_not_undo_what_the_processor_needed():
+    b = Bench()
+    b.q.too_slow()
+    assert b.run(300, GOOD) < 7_000_000 and b.q.note() == "busy processor"
+    b.q.too_slow()
+    assert b.q.bitrate(10_000_000) == 4_500_000
+    b.q.reset()
+    assert b.q.bitrate(10_000_000) == 10_000_000

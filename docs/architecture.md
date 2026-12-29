@@ -105,8 +105,13 @@ as ffmpeg's `v360`, and drives the encoder through V4L2 (`h264_v4l2m2m` in ffmpe
 driver). From picking a frame up to its last packet: about 5 ms. If it exits with an error within ten
 seconds, the daemon uses x264 until it is restarted.
 
-Everything runs at `nice 10`, so a game wins every race for the CPU. When x264 cannot keep up, the
-watchdog lowers the bitrate by 30 %, twice at most.
+Everything runs at `nice 10`, so a game wins every race for the CPU. 
+**Bitrate.** `server/quality.py` decides how much of the wanted bitrate is used. Players report losses,
+freezes and queueing every second; the weakest live viewer decides, because there is one encode for
+everybody. A bad report cuts to a little under what got through, good ones raise it again, and a level that
+failed is left alone for a while. The video chip takes the new value while running (`bitrate <n>` on
+sfenc's stdin); x264 has to restart, a 0.3 s freeze, so it follows only real changes. When x264 itself
+cannot keep up, the cut stays until the stream stops.
 
 ## Picture age (the truth about "is it live")
 
