@@ -8,6 +8,9 @@
 //   out 1: RTP to 127.0.0.1:<port>   the live path, forwarded to MediaMTX by the daemon
 //   out 2: FLV on stdout             a copy for the muxer (HLS, recordings); dropped when it lags
 //
+// Commands arrive as lines on stdin: "bitrate <bits per second>". When stdin is a pipe and closes, the
+// daemon is gone and this program goes too.
+//
 // The ring is opened read-only and nothing is ever locked: whatever happens here, the compositor
 // cannot notice.
 #define _GNU_SOURCE
@@ -76,6 +79,7 @@ typedef struct {
     size_t size;
     ino_t inode;
     uint32_t w, h, slot;
+    float u0, v0, u1, v1;             // which part of the whole picture the frames show
 } Ring;
 
 static void ring_close(Ring *r) {
@@ -87,7 +91,7 @@ static int ring_open(Ring *r) {
     int fd = open(r->path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
     struct stat st;
-    uint32_t head[3];
+    uint32_t head[12];
     if (fstat(fd, &st) || pread(fd, head, sizeof head, 0) != sizeof head) { close(fd); return 0; }
     size_t need = RING_HDR + (size_t)RING_SLOTS * head[2];
     if (!head[0] || !head[1] || head[2] < SLOT_HDR + (uint64_t)head[0] * head[1] * 4 ||
@@ -98,6 +102,8 @@ static int ring_open(Ring *r) {
     ring_close(r);
     r->map = p; r->size = need; r->inode = st.st_ino;
     r->w = head[0]; r->h = head[1]; r->slot = head[2];
+    r->u0 = r->v0 = 0; r->u1 = r->v1 = 1;                                  // an older layer: everything
+    if (head[4] >= 2) memcpy(&r->u0, &head[6], 4 * sizeof(float));
     return 1;
 }
 
@@ -111,7 +117,7 @@ static uint64_t ring_seq(const Ring *r, int i) {
 typedef struct { uint32_t off; uint8_t w[4]; } Tap;
 
 typedef struct {
-    int x0, sw, sh;                   // region of the captured frame that is read
+    int sw, sh;                       // size of the captured frames
     int w, h;                         // output size
     Tap *luma, *chroma;
     uint8_t *y;                       // region as luma
@@ -134,37 +140,29 @@ static void tap_set(Tap *t, double u, double v, int sw, int sh) {
     t->w[3] = (uint8_t)d;
 }
 
-// Output pixel -> source position, both in pixels. The flat view is the same projection ffmpeg's v360
-// was asked for: a 180 degree fisheye seen through a 110x75 degree window.
-static void project(const char *layout, double px, double py, int w, int h, int sw, int sh,
-                    double *u, double *v) {
+// Output pixel -> place in the whole upright picture, 0..1 over both eyes side by side. The flat view is
+// the same projection ffmpeg's v360 gets: a 180 degree fisheye seen through a 110x75 degree window.
+static void project(const char *layout, double px, double py, int w, int h, double *u, double *v) {
     if (!strncmp(layout, "mono-flat", 9)) {
         double x = (2 * px / w - 1) * tan(55 * M_PI / 180), y = (2 * py / h - 1) * tan(37.5 * M_PI / 180);
         double r = hypot(x, y), t = atan(r) / (M_PI / 2);
         double k = r > 1e-9 ? t / r : 2 / M_PI;
-        *u = (x * k + 1) * sw / 2;
-        *v = (y * k + 1) * sh / 2;
+        *u = (x * k + 1) / 4 + (strcmp(layout, "mono-flat-right") ? 0 : .5);
+        *v = (y * k + 1) / 2;
     } else {
-        *u = px * sw / w;
-        *v = py * sh / h;
+        *u = px / w * (strcmp(layout, "mono-round") ? 1 : .5);
+        *v = py / h;
     }
 }
 
-static void view_init(View *g, const char *layout, uint32_t cw, uint32_t ch) {
-    int eye = (int)(cw / 2) & ~1;
+static void view_init(View *g, const char *layout, const Ring *r, int w, int h) {
     memset(g, 0, sizeof *g);
-    if (!strcmp(layout, "stereo")) {
-        g->sw = (int)cw & ~1; g->sh = (int)ch & ~1;
-        g->w = g->sw; g->h = g->sh;
-    } else {
-        g->sw = eye;
-        g->sh = eye < (int)ch ? eye : (int)ch & ~1;
-        if (!strcmp(layout, "mono-flat-right")) g->x0 = eye;
-        g->w = 1280; g->h = 720;
-        if (!strcmp(layout, "mono-round")) { g->w = g->sw; g->h = g->sh; }
-        else if (strncmp(layout, "mono-flat", 9)) die("layout %s is not supported", layout);
-    }
+    if (strncmp(layout, "mono-flat", 9) && strcmp(layout, "mono-round") && strcmp(layout, "stereo"))
+        die("layout %s is not supported", layout);
+    g->sw = (int)r->w & ~1; g->sh = (int)r->h & ~1;
+    g->w = w; g->h = h;
     int cw2 = g->w / 2, ch2 = g->h / 2, sw2 = g->sw / 2, sh2 = g->sh / 2;
+    double su = r->w / (double)(r->u1 - r->u0), sv = r->h / (double)(r->v1 - r->v0);
     g->luma = malloc(sizeof(Tap) * (size_t)g->w * g->h);
     g->chroma = malloc(sizeof(Tap) * (size_t)cw2 * ch2);
     g->y = malloc((size_t)g->sw * g->sh + 16);
@@ -173,13 +171,13 @@ static void view_init(View *g, const char *layout, uint32_t cw, uint32_t ch) {
     double u, v;
     for (int j = 0; j < g->h; ++j)
         for (int i = 0; i < g->w; ++i) {
-            project(layout, i + .5, j + .5, g->w, g->h, g->sw, g->sh, &u, &v);
-            tap_set(&g->luma[j * g->w + i], u - .5, v - .5, g->sw, g->sh);
+            project(layout, i + .5, j + .5, g->w, g->h, &u, &v);
+            tap_set(&g->luma[j * g->w + i], (u - r->u0) * su - .5, (v - r->v0) * sv - .5, g->sw, g->sh);
         }
     for (int j = 0; j < ch2; ++j)
         for (int i = 0; i < cw2; ++i) {
-            project(layout, 2 * i + 1, 2 * j + 1, g->w, g->h, g->sw, g->sh, &u, &v);
-            tap_set(&g->chroma[j * cw2 + i], u / 2 - .5, v / 2 - .5, sw2, sh2);
+            project(layout, 2 * i + 1, 2 * j + 1, g->w, g->h, &u, &v);
+            tap_set(&g->chroma[j * cw2 + i], (u - r->u0) * su / 2 - .5, (v - r->v0) * sv / 2 - .5, sw2, sh2);
         }
 }
 
@@ -187,7 +185,7 @@ static void view_init(View *g, const char *layout, uint32_t cw, uint32_t ch) {
 // compositor could overwrite the slot well under a millisecond.
 static void to_planes(const View *g, const uint8_t *bgra, size_t stride) {
     for (int j = 0; j < g->sh; ++j) {
-        const uint8_t *s = bgra + (size_t)j * stride + (size_t)g->x0 * 4;
+        const uint8_t *s = bgra + (size_t)j * stride;
         uint8_t *d = g->y + (size_t)j * g->sw;
         int i = 0;
 #ifdef SIMD
@@ -207,7 +205,7 @@ static void to_planes(const View *g, const uint8_t *bgra, size_t stride) {
         }
     }
     for (int j = 0; j < g->sh / 2; ++j) {
-        const uint8_t *s0 = bgra + (size_t)(2 * j) * stride + (size_t)g->x0 * 4, *s1 = s0 + stride;
+        const uint8_t *s0 = bgra + (size_t)(2 * j) * stride, *s1 = s0 + stride;
         uint8_t *d = g->uv + (size_t)j * (g->sw / 2) * 2;
         int i = 0;
 #ifdef SIMD
@@ -391,7 +389,8 @@ static void codec_open(Codec *c, const char *dev, int w, int h, int fps, int bit
     set_ctrl(c->fd, V4L2_CID_MPEG_VIDEO_BITRATE_PEAK, bitrate, "peak bitrate");
     set_ctrl(c->fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE, gop, "gop");
     set_ctrl(c->fd, V4L2_CID_MPEG_VIDEO_H264_PROFILE, V4L2_MPEG_VIDEO_H264_PROFILE_HIGH, "profile");
-    set_ctrl(c->fd, V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_MPEG_VIDEO_H264_LEVEL_4_2, "level");
+    set_ctrl(c->fd, V4L2_CID_MPEG_VIDEO_H264_LEVEL, (w + 15) / 16 * ((h + 15) / 16) > 8704
+             ? V4L2_MPEG_VIDEO_H264_LEVEL_5_1 : V4L2_MPEG_VIDEO_H264_LEVEL_4_2, "level");
     set_ctrl(c->fd, V4L2_CID_MPEG_VIDEO_HEADER_MODE, V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME, "header mode");
     // a viewer can join at any keyframe, so each one has to bring its headers along
     set_ctrl(c->fd, V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 1, "headers on every keyframe");
@@ -553,6 +552,28 @@ static void flv_frame(const Nal *nals, int count, uint32_t ms, int key) {
 
 // -------------------------------------------------------------------------------------- main
 
+// Returns 0 when whoever started us has gone away.
+static int read_commands(Codec *c) {
+    static char line[128];
+    static size_t have;
+    ssize_t n = read(STDIN_FILENO, line + have, sizeof line - 1 - have);
+    if (n == 0) return 0;
+    if (n < 0) return errno == EAGAIN || errno == EINTR;
+    have += (size_t)n;
+    line[have] = 0;
+    for (char *end; (end = strchr(line, '\n'));) {
+        int value;
+        if (sscanf(line, "bitrate %d", &value) == 1 && value >= 100000) {
+            set_ctrl(c->fd, V4L2_CID_MPEG_VIDEO_BITRATE, value, "bitrate");
+            set_ctrl(c->fd, V4L2_CID_MPEG_VIDEO_BITRATE_PEAK, value, "peak bitrate");
+        }
+        have -= (size_t)(end + 1 - line);
+        memmove(line, end + 1, have + 1);
+    }
+    if (have == sizeof line - 1) have = 0;                                  // a line that long is noise
+    return 1;
+}
+
 static void write_stats(const char *path, unsigned long frames, double fps, double encode, double convert) {
     char tmp[512];
     if (!path || !*path || snprintf(tmp, sizeof tmp, "%s.new", path) >= (int)sizeof tmp) return;
@@ -566,12 +587,12 @@ static void write_stats(const char *path, unsigned long frames, double fps, doub
 int main(int argc, char **argv) {
     Ring ring = {.path = "/dev/shm/streamframe_frames"};
     const char *layout = "mono-flat", *device = "", *stats = "";
-    int fps = 60, bitrate = 10000000, port = 0, probe = 0;
+    int fps = 60, bitrate = 10000000, port = 0, probe = 0, width = 1280, height = 720;
     double epoch = 0;
     static const struct option opts[] = {
         {"shm", 1, 0, 's'}, {"layout", 1, 0, 'l'}, {"device", 1, 0, 'd'}, {"stats", 1, 0, 't'},
         {"fps", 1, 0, 'f'}, {"bitrate", 1, 0, 'b'}, {"rtp", 1, 0, 'p'}, {"epoch", 1, 0, 'e'},
-        {"probe", 0, 0, 'q'}, {0, 0, 0, 0}};
+        {"size", 1, 0, 'z'}, {"probe", 0, 0, 'q'}, {0, 0, 0, 0}};
     for (int c; (c = getopt_long(argc, argv, "", opts, NULL)) != -1;) switch (c) {
         case 's': ring.path = optarg; break;
         case 'l': layout = optarg; break;
@@ -581,11 +602,13 @@ int main(int argc, char **argv) {
         case 'b': bitrate = atoi(optarg); break;
         case 'p': port = atoi(optarg); break;
         case 'e': epoch = atof(optarg); break;
+        case 'z': if (sscanf(optarg, "%dx%d", &width, &height) != 2) die("bad size"); break;
         case 'q': probe = 1; break;
         default: return 2;
     }
     if (probe) { close(open_encoder(device)); return 0; }     // "is there an encoder I may use?"
     if (fps < 1 || fps > 240 || bitrate < 100000) die("bad fps or bitrate");
+    if (width < 96 || height < 96 || width > 8192 || height > 8192 || width % 2 || height % 2) die("bad size");
 
     struct sigaction sa = {.sa_handler = on_signal};
     sigaction(SIGTERM, &sa, NULL);
@@ -593,9 +616,9 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
     if (!ring_open(&ring)) die("no frames at %s", ring.path);
-    const uint32_t cw = ring.w, ch = ring.h;
+    const Ring first = ring;
     View view;
-    view_init(&view, layout, cw, ch);
+    view_init(&view, layout, &ring, width, height);
     Codec codec;
     // keyframes are asked for by the clock below; the encoder's own count is only a safety net
     codec_open(&codec, device, view.w, view.h, fps, bitrate, fps * 4);
@@ -605,6 +628,10 @@ int main(int argc, char **argv) {
     if (epoch <= 0) epoch = now_wall();
     pthread_t flv;
     if (pthread_create(&flv, NULL, flv_writer, NULL)) die("no thread");
+
+    struct stat in;
+    int commands = !fstat(STDIN_FILENO, &in) && S_ISFIFO(in.st_mode);
+    if (commands) fcntl(STDIN_FILENO, F_SETFL, fcntl(STDIN_FILENO, F_GETFL) | O_NONBLOCK);
 
     uint64_t last = 0;
     double due = 0, last_write = 0, last_key = 0, t_stat = now_mono(), t_ring = t_stat, last_out = t_stat;
@@ -619,7 +646,8 @@ int main(int argc, char **argv) {
             struct stat st;
             if (stat(ring.path, &st) || st.st_ino != ring.inode) {          // the compositor restarted
                 if (ring_open(&ring)) {
-                    if (ring.w != cw || ring.h != ch) break;                // new size: the daemon starts us again
+                    if (ring.w != first.w || ring.h != first.h || memcmp(&ring.u0, &first.u0, 4 * sizeof(float)))
+                        break;                                              // another view: the daemon starts us again
                     last = 0;
                 }
             }
@@ -638,7 +666,9 @@ int main(int argc, char **argv) {
                 if (s > best) { best = s; slot = i; }
             }
             int fresh = 0;
+            uint64_t taken = 0;                                             // when the compositor presented it, ns
             if (slot >= 0) {
+                memcpy(&taken, ring.map + RING_HDR + (size_t)slot * ring.slot + 8, 8);
                 const uint8_t *px = ring.map + RING_HDR + (size_t)slot * ring.slot + SLOT_HDR;
                 to_planes(&view, px, (size_t)ring.w * 4);
                 __atomic_thread_fence(__ATOMIC_ACQUIRE);
@@ -652,7 +682,9 @@ int main(int argc, char **argv) {
             if (fresh || (last && t - last_write > 0.1)) {                  // a still picture keeps players alive
                 int i = codec.free_in[--codec.nfree];
                 remap(&view, codec.in[i].p, codec.stride, codec.uv_offset);
-                double wall = now_wall() - (now_mono() - t) - epoch;
+                // count from the moment it was presented when the layer says so, not from when we saw it
+                double from = fresh && t - (double)taken / 1e9 >= 0 && t - (double)taken / 1e9 < 0.5 ? (double)taken / 1e9 : t;
+                double wall = now_wall() - (now_mono() - from) - epoch;
                 struct v4l2_plane ip = {.bytesused = (uint32_t)codec.frame_size, .length = (uint32_t)codec.in[i].len};
                 struct v4l2_buffer q = {.index = (uint32_t)i, .type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
                                         .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &ip};
@@ -700,6 +732,7 @@ int main(int argc, char **argv) {
         }
         t = now_mono();
         if (in_flight && t - last_out > 3) { fprintf(stderr, "sfenc: the encoder stopped answering\n"); rc = 1; break; }
+        if (commands && !read_commands(&codec)) break;
         if (t - t_stat >= 1) {
             write_stats(stats, frames, (double)window / (t - t_stat), window ? sum_encode / (double)window * 1000 : 0,
                         window ? sum_convert / (double)window * 1000 : 0);

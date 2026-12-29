@@ -48,8 +48,8 @@ Capture is opt-in through the environment of the compositor:
 # ~/.config/systemd/user/steamvr.service.d/50-streamframe.conf
 [Service]
 Environment=STREAMFRAME_CAP=1
-Environment=STREAMFRAME_CAP_W=1440      # capture width per eye; height follows the aspect ratio
-Environment=STREAMFRAME_CAP_FPS=60      # cap on captured frames
+Environment=STREAMFRAME_CAP_W=1440      # these two count only until a daemon asks for something:
+Environment=STREAMFRAME_CAP_FPS=60      # it knows what the viewers watch
 Environment=STREAMFRAME_CAP_SHM=/streamframe_frames
 ```
 
@@ -70,6 +70,7 @@ python3 server/streamframe.py --help
 Useful flags: `--rtsp-url ''` (HLS only), `--token <secret>` (require a token on every route except
 `/healthz`), `--encoder x264` (never use the video chip), `--allow-host <name>` (when the page is opened
 under a name of your own, e.g. behind a reverse proxy), `--webrtc-url` (MediaMTX on another machine),
+`--height 1080` (sharper, for the video chip), `--capture-width` (pixels across both eyes for x264),
 `--hls-time`, `--hls-window`, `--idle`, `--vf` (raw ffmpeg filter chain), `-v`.
 
 ## Verify

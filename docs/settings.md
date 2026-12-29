@@ -7,7 +7,8 @@ and it is built so that a mistake costs a second of picture, never a dead stream
 
 | setting | range | reaches |
 |---|---|---|
-| `bitrate` | 1M – 12M | encoder |
+| `bitrate` | 1M – 20M | encoder |
+| `height` | 720, 1080 | encoder |
 | `fps` | 15 – 120 | encoder |
 | `layout` | `mono-flat`, `mono-flat-right`, `mono-round`, `passthrough`, `stereo` | encoder |
 | `threads` | 0 – 8 (0 = whatever x264 picks; the video chip ignores it) | encoder |

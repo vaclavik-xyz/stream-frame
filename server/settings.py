@@ -21,6 +21,8 @@ import json
 import os
 import tempfile
 
+import view as views
+
 
 def _core():
     """Import the daemon lazily: streamframe imports this module, and a cycle helps nobody."""
@@ -39,11 +41,11 @@ SETTINGS_VERSION = 1
 DEFAULT_PATH = "~/.config/streamframe/settings.json"
 
 # what a change costs: encoder fields need a new ffmpeg process, the rest only touch the daemon
-ENCODER_FIELDS = {"bitrate", "fps", "layout", "threads", "nice", "adapt", "record", "record_time"}
+ENCODER_FIELDS = {"bitrate", "fps", "height", "layout", "threads", "nice", "adapt", "record", "record_time"}
 LIVE_FIELDS = {"gaze"}
 
-BITRATE_MIN = 1 * 1024 ** 2          # binary on purpose: the limits are what the panel shows (1M..12M)
-BITRATE_MAX = 12 * 1024 ** 2
+BITRATE_MIN = 1 * 1024 ** 2          # binary on purpose: the limits are what the panel shows (1M..20M)
+BITRATE_MAX = 20 * 1024 ** 2
 FPS_MIN, FPS_MAX = 15, 120
 THREADS_MAX = 8
 
@@ -102,6 +104,13 @@ def _bool(name: str):
     return check
 
 
+def _height(value) -> int:
+    n = _int("height", 1, 10_000)(value)
+    if n not in views.HEIGHTS:
+        raise ValueError(f"height has to be one of {', '.join(map(str, views.HEIGHTS))}")
+    return n
+
+
 def _layout(value) -> str:
     LAYOUTS = _core().LAYOUTS
     if not isinstance(value, str) or value not in LAYOUTS:
@@ -112,6 +121,7 @@ def _layout(value) -> str:
 VALIDATORS = {
     "bitrate": _bitrate,
     "fps": _int("fps", FPS_MIN, FPS_MAX),
+    "height": _height,
     "layout": _layout,
     "threads": _int("threads", 0, THREADS_MAX),
     "nice": _int("nice", 0, 19),
@@ -126,6 +136,7 @@ VALIDATORS = {
 LIMITS = {
     "bitrate": {"kind": "size", "min": BITRATE_MIN, "max": BITRATE_MAX},
     "fps": {"kind": "int", "min": FPS_MIN, "max": FPS_MAX},
+    "height": {"kind": "choice", "values": list(views.HEIGHTS)},
     "threads": {"kind": "int", "min": 0, "max": THREADS_MAX},
     "nice": {"kind": "int", "min": 0, "max": 19},
     "record_time": {"kind": "int", "min": 30, "max": 3600},
@@ -140,6 +151,7 @@ def current(cfg) -> dict:
     return {
         "bitrate": cfg.bitrate,
         "fps": cfg.fps,
+        "height": cfg.height,
         "layout": cfg.layout,
         "threads": cfg.threads,
         "nice": cfg.nice,

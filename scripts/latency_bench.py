@@ -206,8 +206,14 @@ class Stack:
                      f"webrtcLocalUDPAddress: :{ice}\napi: yes\napiAddress: 127.0.0.1:{api}\npaths:\n  vr:\n"
                      f"    runOnDemand: curl -s -m 6 -o /dev/null http://127.0.0.1:{self.http}/wake\n"
                      f"    runOnDemandCloseAfter: 0s\n")
-        self.feed = mp.Process(target=writer, args=(self.ring, a.present_fps, self.stop), daemon=True)
-        self.feed.start()
+        self.feed = self.host = None
+        extra = []
+        if a.compositor:
+            extra = ["--want", self.ring + "-want"]
+            self.host = self._compositor(a)
+        else:
+            self.feed = mp.Process(target=writer, args=(self.ring, a.present_fps, self.stop), daemon=True)
+            self.feed.start()
         time.sleep(1.0)
         logs = open(os.path.join(self.tmp, "daemon.log"), "wb")
         self.mtx = subprocess.Popen([a.mediamtx, conf], stdout=logs, stderr=logs)
@@ -217,7 +223,7 @@ class Stack:
              "--bind", bind, "--shm", self.ring, "--hls-dir", os.path.join(self.tmp, "hls"), "--no-settings",
              "--gaze", "off", "--rtsp-url", f"rtsp://127.0.0.1:{rtsp}/vr", "--audio", a.audio,
              "--mediamtx-api", f"http://127.0.0.1:{api}", "--webrtc-url", f"http://{host}:{whep}/vr",
-             *a.daemon_args.split()], stdout=logs, stderr=logs)
+             *extra, *a.daemon_args.split()], stdout=logs, stderr=logs)
         self.clock = http.server.ThreadingHTTPServer.__new__(http.server.ThreadingHTTPServer)
         # skip server_bind()'s reverse lookup: it blocks for half a minute on some machines
         http.server.ThreadingHTTPServer.__init__(self.clock, (bind, clock), Clock, bind_and_activate=False)
@@ -233,8 +239,26 @@ class Stack:
             except OSError:
                 time.sleep(0.1)
 
+    def _compositor(self, a) -> subprocess.Popen:
+        """layer/test_present with the real capture layer loaded, in place of the ring writer."""
+        layer = os.path.abspath(os.path.join(a.repo, "build", "libvrcap.so"))
+        folder = os.path.join(self.tmp, "vulkan", "implicit_layer.d")
+        os.makedirs(folder)
+        with open(os.path.join(a.repo, "layer", "vrcap_layer.json")) as fh:
+            manifest = json.load(fh)
+        manifest["layer"]["library_path"] = layer
+        with open(os.path.join(folder, "streamframe.json"), "w") as fh:
+            json.dump(manifest, fh)
+        name = "/" + os.path.basename(self.ring)
+        env = {**os.environ, "XDG_DATA_HOME": self.tmp, "STREAMFRAME_CAP": "1", "STREAMFRAME_CAP_SHM": name,
+               "STREAMFRAME_CAP_WANT": name + "-want"}
+        return subprocess.Popen([a.compositor, "4320", "2160", "300", "80", "clock"], env=env)
+
     def close(self) -> None:
         self.stop.set()
+        if self.host:
+            self.host.terminate()
+            self.host.wait()
         for proc in (self.daemon, self.mtx):
             proc.send_signal(signal.SIGTERM)
         for proc in (self.daemon, self.mtx):
@@ -242,11 +266,13 @@ class Stack:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 proc.kill()
-        self.feed.join(timeout=2)
-        if self.feed.is_alive():
-            self.feed.terminate()
-        if os.path.exists(self.ring):
-            os.unlink(self.ring)
+        if self.feed:
+            self.feed.join(timeout=2)
+            if self.feed.is_alive():
+                self.feed.terminate()
+        for path in (self.ring, self.ring + "-want"):
+            if os.path.exists(path):
+                os.unlink(path)
 
 
 def busy(names: str) -> str:
@@ -349,6 +375,7 @@ def main() -> int:
     ap.add_argument("--audio", default="")
     ap.add_argument("--seconds", type=float, default=20)
     ap.add_argument("--present-fps", type=float, default=60, help="how often the fake compositor presents")
+    ap.add_argument("--compositor", default="", help="build/test_present: present through the real layer (Linux)")
     ap.add_argument("--daemon-args", default="", help="extra daemon flags, space separated")
     ap.add_argument("--browser", default="", help="Chromium-based browser binary (default: installed Chrome)")
     ap.add_argument("--user-agent", default="", help="pretend to be another device")

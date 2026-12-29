@@ -84,6 +84,12 @@ def test_unknown_layout_is_an_error():
 # --------------------------------------------------------------- encoder
 
 
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
 def encoder(cfg):
     return vs.Encoder(cfg, vs.FrameRing("/nonexistent"))
 
@@ -244,6 +250,11 @@ def test_ring_missing_file():
 class FakeEncoder:
     def __init__(self):
         self.calls = 0
+        self.quality = vs.quality.Quality()
+        self.age = 60.0
+
+    def uptime(self):
+        return self.age
 
     def ensure(self):
         self.calls += 1
@@ -1099,6 +1110,187 @@ def test_sound_works_asks_the_real_ffmpeg():
     assert vs.sound_works(vs.Config(audio="lavfi:sine=frequency=440")) is True
     assert vs.sound_works(vs.Config(audio="lavfi:no_such_source")) is False
     assert vs.sound_works(vs.Config(audio="off")) is False
+
+
+# --------------------------------------------------------------- what the layer is asked for
+
+
+def test_the_flat_view_asks_for_a_quarter_of_one_eye():
+    shot = vs.views.view("mono-flat", 1080)
+    u0, v0, u1, v1 = shot.region
+    assert (shot.width, shot.height) == (1920, 1080)
+    assert 0 < u0 and u1 < 0.5 and (u1 - u0) * 2 * (v1 - v0) < 0.27
+    right = vs.views.view("mono-flat-right", 1080).region
+    assert (right[0], right[2]) == (u0 + 0.5, u1 + 0.5)
+
+
+def test_the_region_holds_every_pixel_of_the_flat_view():
+    import math
+    u0, v0, u1, v1 = vs.views.view("mono-flat", 720).region
+    for px in range(0, 1281, 64):
+        for py in range(0, 721, 36):
+            x, y = (2 * px / 1280 - 1) * math.tan(math.radians(55)), (2 * py / 720 - 1) * math.tan(math.radians(37.5))
+            r = math.hypot(x, y)
+            k = math.atan(r) / (math.pi / 2) / r if r else 0
+            assert u0 < (x * k + 1) / 4 < u1 and v0 < (y * k + 1) / 2 < v1
+
+
+def v2_ring(path, generation, w=8, h=4):
+    slot = write_ring(path, w, h)
+    with open(path, "r+b") as fh:
+        fh.seek(16)
+        fh.write(struct.pack("<II4fII", 2, generation, 0.1, 0.2, 0.4, 0.8, 4320, 2160))
+    return slot
+
+
+def test_the_encoder_waits_for_the_ring_that_answers_its_request(tmp_path):
+    path = tmp_path / "ring"
+    v2_ring(path, 1)                                          # what the last viewer watched
+    enc = vs.Encoder(vs.Config(shm=str(path), want=str(tmp_path / "want")), vs.FrameRing(str(path)))
+    enc.request.generation = 41
+
+    def layer():
+        time.sleep(0.3)
+        path.unlink()
+        v2_ring(path, enc.request.generation)
+    threading.Thread(target=layer, daemon=True).start()
+    began = time.monotonic()
+    assert enc._open_ring(True) and enc.ring.generation == 42 and time.monotonic() - began > 0.25
+    enc.request.close()
+
+
+def test_a_sleeping_compositor_leaves_the_last_picture(tmp_path):
+    """Headset off the head: no present, no new ring. Viewers used to see the last frame, and still do."""
+    path = tmp_path / "ring"
+    v2_ring(path, 7)
+    enc = vs.Encoder(vs.Config(shm=str(path), want=str(tmp_path / "want")), vs.FrameRing(str(path)))
+    with open(path, "r+b") as fh:
+        fh.seek(24)
+        fh.write(struct.pack("<4f", 0.05, 0.2, 0.45, 0.8))
+    assert enc._open_ring(True)                               # shows more than the flat view needs
+    assert not enc._open_ring(False)                          # but not the whole picture x264 wants
+    enc.request.close()
+
+
+def test_a_stop_between_two_attempts_lets_the_layer_rest(tmp_path, monkeypatch):
+    want = tmp_path / "want"
+    enc = vs.Encoder(vs.Config(shm=str(tmp_path / "none"), want=str(want)), vs.FrameRing(str(tmp_path / "none")))
+    monkeypatch.setattr(enc, "LINGER", 0.2)
+    active = lambda: want.exists() and struct.unpack_from(vs.capture_request.FORMAT, want.read_bytes())[3]  # noqa: E731
+    enc.ensure()
+    for _ in range(80):
+        time.sleep(0.05)
+        if enc.restarts:                                      # the first attempt has failed, the pause is on
+            break
+    assert enc.restarts and active() == 1
+    enc.stop()
+    for _ in range(80):
+        time.sleep(0.05)
+        if active() == 0:
+            break
+    assert active() == 0
+    enc.shutdown()
+
+
+def test_the_daemon_tells_the_layer_to_rest_when_it_starts(tmp_path):
+    port, want = free_port(), tmp_path / "want"
+    proc = subprocess.Popen([sys.executable, str(ROOT / "server" / "streamframe.py"), "--port", str(port),
+                             "--bind", "127.0.0.1", "--shm", str(tmp_path / "none"), "--want", str(want),
+                             "--hls-dir", str(tmp_path / "hls"), "--no-settings", "--rtsp-url", "", "--gaze", "off"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(100):
+            time.sleep(0.05)
+            if want.exists():
+                break
+        magic, active = struct.unpack_from("<I", want.read_bytes())[0], struct.unpack_from("<I", want.read_bytes(), 16)[0]
+        assert magic == vs.capture_request.MAGIC and active == 0
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+def test_x264_width_is_a_setting():
+    assert vs.build_config([]).capture_width == 1440
+    assert vs.build_config(["--capture-width", "1024"]).capture_width == 1024
+
+
+def test_an_older_layer_is_taken_as_it_is(tmp_path):
+    path = tmp_path / "ring"
+    write_ring(path)
+    enc = vs.Encoder(vs.Config(shm=str(path), want=str(tmp_path / "want")), vs.FrameRing(str(path)))
+    began = time.monotonic()
+    assert enc._open_ring(True) and time.monotonic() - began < 0.2
+    enc.request.close()
+
+
+def test_x264_asks_for_the_whole_picture_and_nobody_for_nothing(tmp_path):
+    want = tmp_path / "want"
+    write_ring(tmp_path / "ring")
+    enc = vs.Encoder(vs.Config(shm=str(tmp_path / "ring"), want=str(want)), vs.FrameRing(str(tmp_path / "ring")))
+    read = lambda: struct.unpack_from(vs.capture_request.FORMAT, want.read_bytes())  # noqa: E731
+    enc._open_ring(False)
+    assert read()[3] == 1 and read()[7:11] == (0.0, 0.0, 1.0, 1.0)
+    enc.request.rest()
+    assert read()[3] == 0
+    enc.request.close()
+
+
+def test_a_ring_elsewhere_leaves_the_real_layer_alone(tmp_path):
+    assert vs.Encoder(vs.Config(shm=str(tmp_path / "x")), vs.FrameRing("/x")).request is None
+    assert vs.Encoder(vs.Config(), vs.FrameRing("/x")).request.path == vs.WANT_PATH
+
+
+# --------------------------------------------------------------- quality follows the connection
+
+
+def test_a_viewer_in_trouble_lowers_the_bitrate_for_the_next_encoder(server):
+    base, _, enc = server
+    code, _ = post(base + "/api/quality", {"id": "x", "loss": 0.3})
+    assert code == 200 and enc.quality.bitrate(10_000_000) < 7_000_000
+
+
+def test_our_own_restart_is_not_a_weak_connection(server):
+    base, _, enc = server
+    enc.age = 2.0
+    post(base + "/api/quality", {"id": "x", "freezes": 1})
+    assert enc.quality.bitrate(10_000_000) == 10_000_000
+    enc.age = 30.0
+    post(base + "/api/quality", {"id": "x", "freezes": 1})
+    assert enc.quality.bitrate(10_000_000) < 10_000_000
+
+
+def test_a_running_hardware_encoder_is_told_without_a_restart():
+    enc = encoder(vs.Config(bitrate="10M"))
+    proc = subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    enc._proc, enc._encoder_name, enc.live_bitrate = proc, "hardware", vs.mem_suffix("10M")
+    enc.follow_quality()                                   # nothing wrong, nothing said
+    enc.quality.report("a", {"loss": 0.5})
+    enc.follow_quality()
+    said, _ = proc.communicate(timeout=5)
+    enc._proc = None
+    assert re.fullmatch(rb"bitrate \d+\n", said) and int(said.split()[1]) == enc.live_bitrate < 7_200_000
+
+
+def test_x264_returns_all_the_way(monkeypatch):
+    """The last step up is a small one; skipping it left the encoder at 85 % with nothing to show for it."""
+    enc = encoder(vs.Config(bitrate="10M"))
+    restarted = []
+    monkeypatch.setattr(enc, "alive", lambda: True)
+    monkeypatch.setattr(enc, "restart", lambda: restarted.append(1))
+    enc._encoder_name, enc.live_bitrate, enc._restarted_at = "x264", int(vs.mem_suffix("10M") * 0.85), -100.0
+    enc.follow_quality()
+    assert restarted == [1]
+    enc.quality.too_slow()                                 # the same holds below a processor's limit
+    enc.live_bitrate, enc._restarted_at = int(enc.target_bitrate() * 0.85), -100.0
+    enc.follow_quality()
+    assert restarted == [1, 1]
+
+
+def test_adapt_off_means_off():
+    enc = encoder(vs.Config(bitrate="10M", adapt=False))
+    enc.quality.report("a", {"loss": 0.5})
+    assert enc.target_bitrate() == vs.mem_suffix("10M")
 
 
 # --------------------------------------------------------------- hardware encoder

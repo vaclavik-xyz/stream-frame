@@ -24,7 +24,7 @@ def test_a_bitrate_is_normalised_to_the_form_ffmpeg_gets():
 
 
 def test_a_bitrate_that_would_look_broken_is_refused():
-    with pytest.raises(ValueError, match="between 1M and 12M"):
+    with pytest.raises(ValueError, match="between 1M and 20M"):
         prefs.validate({"bitrate": "200k"})
 
 

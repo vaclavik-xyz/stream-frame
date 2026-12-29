@@ -8,7 +8,7 @@ to the headset exactly as before, and a Vulkan layer copies what it was going to
  │  VR app      │──────────────▶│ vrcompositor (SteamVR)        │
  └──────────────┘               │  └─ libvrcap.so  (Vulkan layer)│
                                 └───────────────┬───────────────┘
-                        GPU blit → host-visible │  BGRA, 1440×1440 (per eye)
+                        GPU blit → host-visible │  BGRA, only the part shown
                                                 ▼
                                   /dev/shm/streamframe_frames  (3-slot ring)
                                                 │  newest frame, no queue, no backpressure
@@ -26,39 +26,54 @@ to the headset exactly as before, and a Vulkan layer copies what it was going to
                                                  └── handshake via HTTP :8101/whep ── browser
 ```
 
-## The ring buffer (the only contract between C and Python)
+## The two shared files (the only contract between C and Python)
 
-The layer allocates `shm_open("/streamframe_frames")` sized `64 + 3 * (16 + w*h*4)`.
+**Request**, `/dev/shm/streamframe_want`, 64 bytes, written by the daemon (`server/capture_request.py`) and
+read by the layer at every present: which part of the upright picture, how wide, how many frames a second,
+and a sign of life twice a second. No viewers, or no sign of life for three seconds: the layer does nothing.
+What each layout needs is worked out in `server/view.py`. The flat view needs a quarter of one eye.
 
-Header (64 B, little endian):
+**Ring**, `/dev/shm/streamframe_frames`, `64 + 3 * (16 + w*h*4)` bytes, written by the layer. Header:
 
 | offset | type | meaning |
 |-------:|------|---------|
-| 0  | u32 | width |
-| 4  | u32 | height |
-| 8  | u32 | slot size in bytes (`16 + w*h*4`) |
-| 12 | u32 | active slot (informational) |
+| 0, 4 | u32 | width, height; the width is written last and makes the header valid |
+| 8 | u32 | slot size in bytes (`16 + w*h*4`) |
+| 16 | u32 | version, 2 |
+| 20 | u32 | number of the request this ring answers |
+| 24 | 4 × f32 | part of the whole picture that the frames show |
+| 40, 44 | u32 | size of the compositor's picture |
 
 Each of the 3 slots:
 
 | offset | type | meaning |
 |-------:|------|---------|
-| 0  | u64 | sequence number, written **last** with release semantics |
-| 8  | u64 | reserved / timestamp |
+| 0 | u64 | sequence number; 0 while the pixels change, written **last** with release semantics |
+| 8 | u64 | when the compositor presented it, `CLOCK_MONOTONIC` in ns |
 | 16 | w*h*4 | BGRA pixels, tightly packed, top-down |
 
-The writer memcpy's the pixels, then bumps the slot's sequence. A reader picks the slot with the
-highest sequence, reads its pixels and keeps the sequence as a cursor — so it never blocks the
-compositor and always gets the freshest frame instead of a backlog. If the reader stalls, frames are
-simply overwritten: latency is bounded, frames are lost by design.
+A reader picks the slot with the highest sequence, reads, and checks that the sequence did not move. Nobody
+blocks anybody; a slow reader loses frames. A new request that changes the size or the part makes a new
+file, so a reader that watches the inode never sees two kinds of frame in one ring.
 
-The layer does the copy on the GPU (`vkCmdBlitImage` into a `LINEAR` image, then a buffer copy into
-host-visible memory) and paces itself with a fence, so a slow reader costs dropped frames, not stalls.
-Roughly 1.5 % of compositor frame time at 1440×1440.
+## What the layer costs its host
+
+It runs inside the compositor, on the thread that shows the picture. On present it records one blit and
+submits it; a thread of its own waits for the GPU and copies the pixels. Measured on the Steam Frame
+outside SteamVR with `layer/test_present.c`, 4320×2160 at 80 Hz, time spent in `vkQueuePresentKHR`:
+
+| | median | 95 % | max |
+|---|---|---|---|
+| no capture | 0.02 ms | 0.06 ms | 0.12 ms |
+| layer in 0.1.0 | 3.60 ms | 7.77 ms | 19.2 ms |
+| this layer | 0.06 ms | 0.14 ms | 3.7 ms, the first frame |
+
+Two things made the old one expensive: it read each frame from uncached memory (3 ms for 7 MB; the cached
+type takes 0.15 ms), and it did so on the compositor's own thread, viewers or not.
 
 ## Source modes
 
-* `--source ring` (default) — the Vulkan layer's shared-memory ring: 1440×1440 per eye, BGRA, the only
+* `--source ring` (default) — the Vulkan layer's shared-memory ring: up to 2160×2160 per eye, BGRA, the only
   mode that gives full resolution, and the only one that needs the layer installed and the compositor
   restarted once.
 * `--source v4l2:/dev/video99` — SteamVR's `steamvr-v4l2cam` service copies the composited headset view
@@ -105,8 +120,13 @@ as ffmpeg's `v360`, and drives the encoder through V4L2 (`h264_v4l2m2m` in ffmpe
 driver). From picking a frame up to its last packet: about 5 ms. If it exits with an error within ten
 seconds, the daemon uses x264 until it is restarted.
 
-Everything runs at `nice 10`, so a game wins every race for the CPU. When x264 cannot keep up, the
-watchdog lowers the bitrate by 30 %, twice at most.
+Everything runs at `nice 10`, so a game wins every race for the CPU. 
+**Bitrate.** `server/quality.py` decides how much of the wanted bitrate is used. Players report losses,
+freezes and queueing every second; the weakest live viewer decides, because there is one encode for
+everybody. A bad report cuts to a little under what got through, good ones raise it again, and a level that
+failed is left alone for a while. The video chip takes the new value while running (`bitrate <n>` on
+sfenc's stdin); x264 has to restart, a 0.3 s freeze, so it follows only real changes. When x264 itself
+cannot keep up, the cut stays until the stream stops.
 
 ## Picture age (the truth about "is it live")
 

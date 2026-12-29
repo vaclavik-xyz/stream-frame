@@ -12,7 +12,7 @@ MANIFEST    := layer/vrcap_layer.json
 # the hardware encoder helper: Linux only, optional, and quick only with the CPU's dot product
 SFENC_ARCH  ?= $(if $(filter aarch64,$(shell uname -m)),-march=armv8.2-a+dotprod,)
 
-.PHONY: all layer sfenc test lint run install install-layer install-units clean
+.PHONY: all layer layer-test sfenc test lint run install install-layer install-units clean
 
 all: layer
 
@@ -25,8 +25,15 @@ $(LAYER_OUT): $(LAYER_SRC)
 	  echo "hint: git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers /tmp/vkh"; \
 	  echo "      make layer VULKAN_INC=/tmp/vkh/include"; exit 1; }
 	@mkdir -p build
-	$(CC) $(CFLAGS) -I$(VULKAN_INC) -o $@ $< -ldl
+	$(CC) $(CFLAGS) -I$(VULKAN_INC) -o $@ $< -ldl -lm -lpthread
 	@echo "built $@"
+
+# a process that presents to nothing, for tests/test_layer.py
+layer-test: build/test_present
+
+build/test_present: layer/test_present.c
+	@mkdir -p build
+	$(CC) -O2 -Wall -Wextra -I$(VULKAN_INC) -o $@ $< -lvulkan
 
 sfenc: build/sfenc
 
@@ -52,7 +59,7 @@ test:
 
 lint:
 	$(PY) -m ruff check server tests
-	$(PY) -m py_compile server/streamframe.py server/settings.py server/gaze.py server/hotspot.py server/clip.py server/network.py server/rtsp_push.py
+	$(PY) -m py_compile server/streamframe.py server/settings.py server/gaze.py server/hotspot.py server/clip.py server/network.py server/quality.py server/view.py server/capture_request.py server/rtsp_push.py
 
 # ---------------------------------------------------------------- install
 install: install-layer install-units
@@ -73,6 +80,9 @@ install-units: $(if $(filter Linux,$(shell uname -s)),sfenc,)
 	install -m 644 server/hotspot.py $(PREFIX)/server/hotspot.py
 	install -m 644 server/clip.py $(PREFIX)/server/clip.py
 	install -m 644 server/network.py $(PREFIX)/server/network.py
+	install -m 644 server/quality.py $(PREFIX)/server/quality.py
+	install -m 644 server/view.py $(PREFIX)/server/view.py
+	install -m 644 server/capture_request.py $(PREFIX)/server/capture_request.py
 	install -m 644 server/rtsp_push.py $(PREFIX)/server/rtsp_push.py
 	install -m 644 server/vrstreamd.py $(PREFIX)/server/vrstreamd.py   # alias for existing units
 	install -m 644 server/web/index.html $(PREFIX)/server/web/index.html

@@ -45,11 +45,14 @@ import urllib.request
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs, urlparse
 
+import capture_request
 import clip as clips
 import hotspot
 import network
+import quality
 import rtsp_push
 import settings as prefs
+import view as views
 from gaze import EyeSource, GazeRecorder
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -62,6 +65,7 @@ SLOTS = 3
 SLOT_HDR = 16
 
 RTSP_PATH = "vr"
+RING_PATH, WANT_PATH = "/dev/shm/streamframe_frames", "/dev/shm/streamframe_want"
 
 HLS_FLAGS = "delete_segments+omit_endlist+independent_segments+program_date_time"
 
@@ -76,7 +80,6 @@ BEACON_LOG = "/tmp/streamframe-client.log"
 # env change on the layer side: sharpness is decided by how many pixels the warp
 # gets to read, not by the output size.
 EYE_FOV = "input=fisheye:output=flat:ih_fov=180:iv_fov=180:h_fov=110:v_fov=75"
-OUT_W, OUT_H = 1280, 720
 
 LAYOUTS = {
     # two lens-warped eyes side by side, untouched
@@ -84,17 +87,17 @@ LAYOUTS = {
     # left eye, fisheye unwrapped to a flat 16:9 picture
     "mono-flat": (
         "crop={eye}:{eye}:0:0,"
-        f"v360={EYE_FOV}:w={OUT_W}:h={OUT_H},"
+        f"v360={EYE_FOV}:w={{w}}:h={{h}},"
         "format=yuv420p"
     ),
     # left eye as presented, square
     "mono-round": "crop={eye}:{eye}:0:0",
     # already a flat, undistorted picture (SteamVR headset view, /dev/video99)
-    "passthrough": f"scale=-2:{OUT_H}:flags=bicubic,format=yuv420p",
+    "passthrough": "scale=-2:{h}:flags=bicubic,format=yuv420p",
     # right eye, fisheye unwrapped
     "mono-flat-right": (
         "crop={eye}:{eye}:{eye}:0,"
-        f"v360={EYE_FOV}:w={OUT_W}:h={OUT_H},"
+        f"v360={EYE_FOV}:w={{w}}:h={{h}},"
         "format=yuv420p"
     ),
 }
@@ -183,6 +186,7 @@ class Config:
     bind: str = "0.0.0.0"
     fps: int = 60
     bitrate: str = "4M"
+    height: int = 720                  # lines of the encoded picture, 720 or 1080
     preset: str = "ultrafast"
     encoder: str = "auto"              # auto = the video chip when bin/sfenc can use it | x264
     layout: str = "mono-flat"
@@ -198,7 +202,9 @@ class Config:
     record: str = ""                   # "" = off, "auto" = ~/streamframe-recordings, or a directory
     record_time: int = 300             # seconds per file; the mp4 is only playable once closed
     record_limit: str = "20G"          # oldest files are pruned past this
-    shm: str = "/dev/shm/streamframe_frames"
+    shm: str = RING_PATH
+    want: str = "auto"                 # requests for the layer: a path, "" = none, auto = beside the usual ring
+    capture_width: int = 1440          # both eyes together, for x264, whose filters need the whole picture
     hls_dir: str = "/tmp/streamframe-hls"
     hls_time: int = 1
     hls_window: int = 16
@@ -282,7 +288,7 @@ class Config:
             return None
         # even widths keep the two eyes the same size for ffmpeg's crop
         eye = max(1, (width or 1440) // 2) & ~1
-        return chain.format(eye=eye)
+        return chain.format(eye=eye, h=self.height, w=self.height * 16 // 9)
 
 
 # ----------------------------------------------------------------------------- ring buffer
@@ -306,6 +312,9 @@ class FrameRing:
         self.width = self.height = 0
         self.slot_size = 0
         self.inode = 0
+        self.generation = 0
+        self.takes_requests = False
+        self.region = (0.0, 0.0, 1.0, 1.0)     # part of the whole picture the frames show
 
     def open(self) -> bool:
         try:
@@ -337,6 +346,11 @@ class FrameRing:
             os.close(self._fd)
             self._fd = -1
 
+    def covers(self, region: tuple[float, float, float, float]) -> bool:
+        (a, b, c, d), (u0, v0, u1, v1) = self.region, region
+        slack = 0.002                            # the layer rounds to whole pixels
+        return a <= u0 + slack and b <= v0 + slack and c >= u1 - slack and d >= v1 - slack
+
     def close(self) -> None:
         with self._lock:
             self._release()
@@ -366,6 +380,10 @@ class FrameRing:
         if not (w and h and slot_size) or slot_size < SLOT_HDR + w * h * 4:
             return False
         self.width, self.height, self.slot_size = w, h, slot_size
+        # a layer that takes requests says which one this ring answers; an older one leaves zeros here
+        version, self.generation = struct.unpack_from("<II", self._mm, 16)
+        self.takes_requests = version >= 2
+        self.region = struct.unpack_from("<4f", self._mm, 24) if version >= 2 else (0.0, 0.0, 1.0, 1.0)
         return True
 
     def newest(self) -> int:
@@ -461,6 +479,14 @@ class Encoder:
         self._hw_path: str | None = None      # None = not looked for yet, "" = there is none
         self._hw_failed = False
         self._encoder_name = ""
+        self.quality = quality.Quality()
+        want = cfg.want
+        if want == "auto":
+            # a ring somewhere else belongs to a test or to another machine's setup: leave the real layer alone
+            want = WANT_PATH if cfg.shm == RING_PATH else ""
+        self.request = capture_request.CaptureRequest(want) if want else None
+        self.live_bitrate = 0                 # what the running encoder was told, bits per second
+        self._restarted_at = 0.0
         self._over = threading.Event()        # set while no session is running
         self._over.set()
         self.frames = 0            # frames pushed since daemon start
@@ -557,12 +583,13 @@ class Encoder:
         cmd += ["-vf", vf, "-fps_mode", "passthrough"]
         if cfg.threads:
             cmd += ["-threads", str(cfg.threads)]
+        rate = self.live_bitrate = self.target_bitrate()
         cmd += ["-c:v", "libx264", "-preset", cfg.preset, "-tune", "zerolatency",
-                "-maxrate", cfg.bitrate, "-bufsize", str(mem_suffix(cfg.bitrate) * 2),
+                "-maxrate", str(rate), "-bufsize", str(rate * 2),
                 # keyframes by the clock, not by count: while the picture stands still only ten frames
                 # a second arrive, and segments and new viewers would wait three seconds for one
                 "-force_key_frames", "expr:gte(t,n_forced*0.5)", "-g", str(cfg.fps * 4),
-                "-b:v", cfg.bitrate, "-pix_fmt", "yuv420p"]
+                "-b:v", str(rate), "-pix_fmt", "yuv420p"]
         copy = "f=mpegts:mpegts_copyts=1:flush_packets=1"
         if rtp_port is None:
             return cmd + ["-f", "tee", "-map", "0:v", f"[{copy}]pipe:1"]
@@ -574,6 +601,34 @@ class Encoder:
                       "-f", "tee", "-map", "0:v",
                       f"[f=rtp:use_fifo=0:onfail=ignore:payload_type={rtsp_push.VIDEO_PT}]"
                       f"rtp://127.0.0.1:{rtp_port}?pkt_size=1200|[{copy}:onfail=ignore]pipe:1"]
+
+    # -- bitrate ------------------------------------------------------------
+    def target_bitrate(self) -> int:
+        wanted = mem_suffix(self.cfg.bitrate)
+        return self.quality.bitrate(wanted) if self.cfg.adapt else wanted
+
+    def follow_quality(self) -> None:
+        """Bring the running encoder to the bitrate the connections can take.
+
+        For x264 this restarts the session, so it must not be called from the session's own thread.
+        """
+        target = self.target_bitrate()
+        if not self.live_bitrate or not self.alive() or abs(target - self.live_bitrate) < 0.03 * self.live_bitrate:
+            return
+        if self._encoder_name == "hardware":
+            proc = self._proc
+            try:
+                if proc is not None and proc.stdin is not None:
+                    os.write(proc.stdin.fileno(), f"bitrate {target}\n".encode())
+                    self.live_bitrate = target
+            except (OSError, ValueError):
+                pass                                  # it is on its way out; the next one starts right
+        elif (time.monotonic() - self._restarted_at > (2.5 if target < self.live_bitrate else 10)
+              and (not 0.75 < target / self.live_bitrate < 1.33 or target >= self.quality.ceiling(mem_suffix(self.cfg.bitrate)))):
+            # x264 cannot change its mind while running; a restart is a 0.3 s freeze, so only for a real change
+            self._restarted_at = time.monotonic()
+            log(f"bitrate {fmt_size(self.live_bitrate)} -> {fmt_size(target)} ({self.quality.note() or 'recovered'})")
+            self.restart()
 
     def hw_binary(self) -> str | None:
         """Path of the hardware encoder helper when it can carry this configuration, else None."""
@@ -587,8 +642,11 @@ class Encoder:
 
     def hw_cmd(self, binary: str, epoch: float, rtp_port: int | None) -> list[str]:
         cfg = self.cfg
+        self.live_bitrate = self.target_bitrate()
+        shot = views.view(cfg.layout, cfg.height)
         return [binary, "--shm", cfg.shm, "--layout", cfg.layout, "--fps", str(cfg.fps),
-                "--bitrate", str(mem_suffix(cfg.bitrate)), "--rtp", str(rtp_port or 0),
+                "--size", f"{shot.width}x{shot.height}",
+                "--bitrate", str(self.live_bitrate), "--rtp", str(rtp_port or 0),
                 "--epoch", f"{epoch:.6f}", "--stats", self._progress_path()]
 
     def mux_cmd(self, start_no: int, epoch: float, audio: str | None = None,
@@ -680,7 +738,15 @@ class Encoder:
     # -- supervisor ---------------------------------------------------------
     def _supervise(self) -> None:
         while not self._shutdown.is_set():
-            self._want.wait()
+            # A settings change stops and starts again at once: keep viewers, request and what is known about
+            # the sound source for it. After a real stop nothing may go on working for nobody. This has to
+            # stand here, before the wait, because a stop can also arrive between two attempts.
+            if not self._want.wait(self.LINGER) and not self._shutdown.is_set():
+                self._close_push()
+                if self.request is not None:
+                    self.request.rest()                  # the compositor gets its time back
+                self._sound_back, self._mute_until = False, 0.0      # the next viewer gets a fresh try
+                self._want.wait()
             if self._shutdown.is_set() or not self._want.is_set():
                 continue
             began = time.time()
@@ -693,18 +759,38 @@ class Encoder:
             self.last_exit = rc
             self._seq_no = None                          # re-seed from disk next session
             if self._shutdown.is_set() or not self._want.is_set():
-                # a settings change stops and starts again at once; keep the viewers connected for it,
-                # and a sound source that had failed stays out of it
-                if self._shutdown.is_set() or not self._want.wait(self.LINGER):
-                    self._close_push()
-                    # nobody is left: whoever comes next gets sound at once if it works again
-                    self._sound_back, self._mute_until = False, 0.0
                 continue                                 # intentional stop
             if time.time() - began > 10:
                 self.restarts = 0                        # it ran fine; this is a fresh crash
             self.restarts += 1
             self._shutdown.wait(min(0.2 * self.restarts, 3.0))
         self._close_push()
+        if self.request is not None:
+            self.request.close()
+
+    def _open_ring(self, hw: bool) -> bool:
+        """Ask the layer for what this encoder needs and wait for the first ring that has it."""
+        cfg = self.cfg
+        number = None
+        if self.request is not None:
+            shot = views.view(cfg.layout, cfg.height) if hw else None
+            number = self.request.ask(cfg.fps, shot.capture_width if shot else cfg.capture_width,
+                                      shot.region if shot else (0.0, 0.0, 1.0, 1.0))
+        needed = shot.region if number is not None and shot else (0.0, 0.0, 1.0, 1.0)
+        end = time.monotonic() + 2.0
+        while not self._shutdown.is_set():
+            there = self.ring.open()
+            if there and (number is None or not self.ring.takes_requests or self.ring.generation == number):
+                return True
+            if time.monotonic() > end:
+                # nothing is being presented, so no new ring comes. The last picture will do until then, if it
+                # shows enough; whoever reads it notices the new one.
+                if there and self.ring.covers(needed):
+                    return True
+                break
+            self._shutdown.wait(0.02)
+        self.last_error = f"no frames from the compositor ({cfg.shm})"
+        return False
 
     def _publisher(self, opus: bool) -> rtsp_push.Publisher:
         """The connection to MediaMTX. It outlives encoder restarts, so viewers see a short freeze
@@ -728,13 +814,12 @@ class Encoder:
         device = cfg.v4l2_device()
         if device:
             return self._run_device(device)
-        if not self.ring.open():
-            self.last_error = f"ring not available: {cfg.shm}"
-            self._shutdown.wait(2)
+        hw = self.hw_binary()
+        if not self._open_ring(bool(hw)):
+            self._shutdown.wait(1)
             return -1
         width, height = self.ring.width, self.ring.height
         frame_bytes = width * height * 4
-        hw = self.hw_binary()
         if hw:
             began = time.monotonic()
             rc = self._run_pipeline(width, height, f"{width}x{height}, hardware", self._watch_hw, hw)
@@ -786,6 +871,7 @@ class Encoder:
             if self.ring.stale():
                 self.ring.open()
             self.frames = before + int(self._progress("frame"))
+            self.follow_quality()
         return self._watch(proc, tick)
 
     def _watch(self, proc: subprocess.Popen, tick) -> int:
@@ -803,6 +889,8 @@ class Encoder:
         asked = proc.poll() is None
         if asked:
             proc.terminate()
+        if proc.stdin is not None:
+            proc.stdin.close()
         try:
             rc = proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -844,7 +932,7 @@ class Encoder:
             mux = subprocess.Popen(self._nice(mux_cmd, cfg.nice), stdin=subprocess.PIPE, stderr=fferr)
             proc = subprocess.Popen(
                 self._nice(video_cmd, cfg.nice), stderr=fferr, stdout=mux.stdin,
-                stdin=subprocess.DEVNULL if hw or cfg.v4l2_device() else subprocess.PIPE)
+                stdin=subprocess.DEVNULL if cfg.v4l2_device() else subprocess.PIPE)
             mux.stdin.close()                 # the encoder owns it now; ours would hide its end
             with self._lock:
                 self._proc, self._mux = proc, mux
@@ -923,6 +1011,7 @@ class Encoder:
         if stdin is None:
             return -1
         frame = bytes(frame_bytes)
+        shape = (self.ring.width, self.ring.height, self.ring.region)
         rc = -1
         try:
             while not self._shutdown.is_set():
@@ -943,7 +1032,7 @@ class Encoder:
                     if self.ring.stale():             # compositor restarted -> new ring inode
                         log("ring recreated by the compositor, reopening")
                         if self.ring.open():
-                            if self.ring.width * self.ring.height * 4 != frame_bytes:
+                            if (self.ring.width, self.ring.height, self.ring.region) != shape:
                                 # ffmpeg was told the old size and would read the new frames as noise
                                 log("capture size changed, restarting the encoder")
                                 return 0
@@ -1020,10 +1109,13 @@ class Encoder:
             "last_error": self.last_error,
             "frames": self.frames,
             "layout": self.cfg.layout,
+            "height": self.cfg.height,
             "bitrate": self.cfg.bitrate,
             "readers": self.readers(),
             "encode_ms": self.encode_ms() if self.alive() else None,
             "encoder_name": self._encoder_name,
+            "bitrate_now": fmt_size(self.live_bitrate) if self.alive() and self.live_bitrate else "",
+            "quality_note": self.quality.note() if self.cfg.adapt else "",
             "publishing": bool(self._push and self._push.connected),
             "sound": self._sound,
             "hls_time": self.cfg.hls_time,
@@ -1464,7 +1556,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         global LAST_REQUEST
         url = urlparse(self.path)
         query = parse_qs(url.query)
-        if url.path not in ("/api/settings", "/api/clip", "/whep"):
+        if url.path not in ("/api/settings", "/api/clip", "/api/quality", "/whep"):
             self._json({"error": "not found"}, 404)
             return
         if not self._authorized(query):
@@ -1487,6 +1579,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             else:
                 self._json({"error": str(exc)}, 400)
                 return
+        if url.path == "/api/quality":
+            LAST_REQUEST = time.time()
+            if self.enc.uptime() < 5:
+                payload.pop("freezes", None)          # that was our own restart, not the connection
+            viewer = f"{self.client_address[0]} {str(payload.get('id', ''))[:16]}"
+            self.enc.quality.report(viewer, payload, getattr(self.enc, "live_bitrate", 0))
+            self._json({"ok": True})
+            return
         if url.path == "/api/clip":
             LAST_REQUEST = time.time()
             try:
@@ -1885,7 +1985,7 @@ def clear_hls(cfg: Config) -> None:
 def watchdog(cfg: Config, enc: Encoder, ring: FrameRing) -> None:
     """Idle stop, bitrate adaptation, recording limit. Never raises out of the loop."""
     ticks = 0
-    slow, downgrades = 0, 0
+    slow = 0
     mark = (0.0, 0, 0, -1)                      # clock, ring sequence, frames encoded, session
     while True:
         time.sleep(5)
@@ -1903,14 +2003,12 @@ def watchdog(cfg: Config, enc: Encoder, ring: FrameRing) -> None:
             mark = seen
             starving = src > 0.9 * cfg.fps and got < 0.85 * cfg.fps
             slow = slow + 1 if starving else 0
-            if slow >= 3 and downgrades < 2 and enc.uptime() > 20:
-                bitrate = max(1_500_000, int(mem_suffix(cfg.bitrate) * 0.7))
-                cfg.bitrate = fmt_size(bitrate)
-                downgrades += 1
+            if slow >= 3 and enc.uptime() > 20:
                 slow = 0
-                log(f"encoder cannot keep up ({got:.0f} of {cfg.fps} fps); "
-                    f"lowering to {cfg.bitrate} and restarting")
-                enc.restart()
+                log(f"encoder cannot keep up ({got:.0f} of {cfg.fps} fps), lowering the bitrate")
+                enc.quality.too_slow()
+        if enc.alive() and enc._encoder_name == "x264":
+            enc.follow_quality()
         if ticks % 6 == 0:                     # every 30 s is plenty for a size cap
             rec_dir = cfg.record_dir()
             if rec_dir:
@@ -1922,6 +2020,7 @@ def watchdog(cfg: Config, enc: Encoder, ring: FrameRing) -> None:
                 continue
             if LAST_REQUEST and time.time() - LAST_REQUEST > cfg.idle and enc.readers() == 0:
                 log("idle, stopping encoder")
+                enc.quality.reset()
                 enc.stop(wait=4.0)          # returns once the child is reaped
                 clear_hls(cfg)              # a stale playlist pointing at deleted segments is worse
                 continue
@@ -1936,6 +2035,8 @@ def build_config(argv=None) -> Config:
     ap.add_argument("--bind", default=_env("BIND", "0.0.0.0"))
     ap.add_argument("--fps", type=int, default=60)
     ap.add_argument("--bitrate", default="4M")
+    ap.add_argument("--height", type=int, default=720, choices=views.HEIGHTS,
+                    help="lines of the encoded picture; 1080 is meant for the video chip")
     ap.add_argument("--preset", default="ultrafast")
     ap.add_argument("--encoder", default=_env("ENCODER", "auto"), choices=("auto", "x264"),
                     help="auto = the headset's video chip when it is usable, x264 = always the CPU")
@@ -1959,14 +2060,18 @@ def build_config(argv=None) -> Config:
     ap.add_argument("--nice", type=int, default=int(_env("NICE", 10)),
                     help="nice level for ffmpeg so a game keeps the CPU (0 = off)")
     ap.add_argument("--adapt", action=argparse.BooleanOptionalAction, default=True,
-                    help="lower the bitrate once or twice when the encoder cannot keep up")
+                    help="lower the bitrate while a viewer's connection or the encoder cannot keep up")
     ap.add_argument("--record", default=_env("RECORD", ""),
                     help="mp4 recording dir: a path, 'auto' (~/streamframe-recordings) or '' for off")
     ap.add_argument("--record-time", type=int, default=300,
                     help="seconds per mp4 chunk (each chunk is playable once closed)")
     ap.add_argument("--record-limit", default="20G",
                     help="prune the oldest chunks past this total, e.g. 20G")
-    ap.add_argument("--shm", default=_env("CAP_SHM", "/dev/shm/streamframe_frames"))
+    ap.add_argument("--shm", default=_env("CAP_SHM", RING_PATH))
+    ap.add_argument("--want", default=_env("CAP_WANT", "auto"),
+                    help="where the layer is told what to capture; '' lets it follow its own environment")
+    ap.add_argument("--capture-width", type=int, default=int(_env("CAPTURE_WIDTH", 1440)),
+                    help="pixels across both eyes for x264; less is cheaper, more is sharper")
     ap.add_argument("--hls-dir", default=_env("HLS", "/tmp/streamframe-hls"))
     ap.add_argument("--hls-time", type=int, default=1)
     ap.add_argument("--hls-window", type=int, default=16)
@@ -2047,6 +2152,8 @@ def main(argv=None) -> int:
     runtime = Runtime(cfg, enc, ring)
     Handler.runtime = runtime
     runtime.start_gaze()
+    if enc.request is not None:
+        enc.request.rest()                     # tell the layer there is somebody to ask, and nobody watching
     srv = Server((cfg.bind, cfg.port), Handler)
 
     threading.Thread(target=watchdog, args=(cfg, enc, ring), daemon=True).start()

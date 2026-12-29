@@ -25,7 +25,8 @@ own uplink to the PC.
 
 ## Joining
 
-Open the player, press `s`, and use **Phone → show the joining code**. Two codes appear:
+Open the player and press `p` (or the phone in the toolbar, or **Phone → show the code for a phone** in the
+settings), then choose **headset hotspot**. Two codes appear:
 
 1. the first one joins the Wi-Fi (hidden network, passphrase included),
 2. the second one opens the stream at the address the hotspot handed out.

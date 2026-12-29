@@ -205,8 +205,16 @@
   #qrbox h3 { margin:0 0 2px; font-size:15px; font-weight:650; letter-spacing:-.01em; }
   #qrbox .step { margin:9px 0 6px; font-size:11.5px; color:#4a4f59; }
   #qrbox .step b { color:#0b0d10; font-weight:600; }
+  #qrbox .step b { word-break:break-word; }
+  #qrbox [hidden] { display:none !important; }      /* the display rules around here would win otherwise */
+  #qrbox .ways { display:flex; gap:4px; margin:10px 0 4px; padding:3px; border-radius:10px; background:#e2e4e9; }
+  #qrbox .ways button { flex:1; font:600 12px/1 inherit; padding:9px 6px; border:0; border-radius:8px;
+    background:none; color:#4a4f59; cursor:pointer; }
+  #qrbox .ways button[aria-selected=true] { background:#fff; color:#0b0d10; box-shadow:0 1px 3px rgba(0,0,0,.16); }
+  #qrbox .ways button:focus-visible, #qrbox .done:focus-visible { outline:2px solid #2f8f6b; outline-offset:2px; }
   #qrbox img { display:block; width:auto; max-width:100%; max-height:32vh; margin:0 auto;
     border-radius:9px; background:#fff; image-rendering:pixelated; }
+  @media (max-height: 860px) { #qrbox img { max-height:25vh; } }
   #qrbox .meta { white-space:pre-line; margin:9px 0 14px; font:11px/1.5 ui-monospace,Menlo,monospace; color:#4a4f59; word-break:break-all; }
   #qrbox .done { position:sticky; bottom:0; width:100%; font:600 12.5px/1 inherit; padding:11px;
     border-radius:10px; border:0; background:#0b0d10; color:#f4f5f7; cursor:pointer; }
@@ -240,6 +248,7 @@
   @media (pointer: coarse) {
     #bar button { width:40px; height:38px; }
     #bar { border-radius:15px; }
+    #phone { display:none !important; }   /* this is the phone */
   }
 </style>
 </head>
@@ -252,6 +261,7 @@
   <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M10.6 6.1A9.6 9.6 0 0 1 12 6c6.1 0 9.7 6 9.7 6a17 17 0 0 1-3.3 4M6.5 6.8A17 17 0 0 0 2.3 12S5.9 18 12 18a9.4 9.4 0 0 0 3.5-.7"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2M3 3l18 18"/></symbol>
   <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h9M18 7h2M4 12h3M12 12h8M4 17h9M18 17h2"/><circle cx="15.5" cy="7" r="2"/><circle cx="9.5" cy="12" r="2"/><circle cx="15.5" cy="17" r="2"/></symbol>
   <symbol id="i-expand" viewBox="0 0 24 24"><path d="M9 4H5.6A1.6 1.6 0 0 0 4 5.6V9M15 4h3.4A1.6 1.6 0 0 1 20 5.6V9M20 15v3.4a1.6 1.6 0 0 1-1.6 1.6H15M4 15v3.4A1.6 1.6 0 0 0 5.6 20H9"/></symbol>
+  <symbol id="i-phone" viewBox="0 0 24 24"><rect x="7" y="2.8" width="10" height="18.4" rx="2.4"/><path d="M10.8 18.2h2.4"/></symbol>
   <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
   <symbol id="i-scissors" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.6"/><circle cx="6" cy="18" r="2.6"/><path d="M8.2 7.6 19 18M8.2 16.4 19 6"/></symbol>
   <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3.4 2.9 19.3h18.2L12 3.4z"/><path d="M12 9.2v4.4M12 16.9h.01"/></symbol>
@@ -282,6 +292,7 @@
   <button id="stats" title="stats (t)" aria-label="stats"><svg class="ico"><use href="#i-activity"/></svg></button>
   <button id="gazebtn" title="eye tracking reticle (g)" aria-label="eye tracking"><svg class="ico"><use href="#i-eye"/></svg></button>
   <button id="settings" title="settings (s)" aria-label="settings"><svg class="ico"><use href="#i-sliders"/></svg></button>
+  <button id="phone" title="watch on a phone (p)" aria-label="watch on a phone"><svg class="ico"><use href="#i-phone"/></svg></button>
   <button id="fs" title="fullscreen (f)" aria-label="fullscreen"><svg class="ico"><use href="#i-expand"/></svg></button>
   <button id="clip" title="clip the last 30 s (k)" aria-label="clip the last 30 seconds"><svg class="ico"><use href="#i-scissors"/></svg></button>
   <button id="hide" title="hide everything (c)" aria-label="hide overlays"><svg class="ico"><use href="#i-eye-off"/></svg></button>
@@ -306,7 +317,11 @@
 </div>
 <div id="qrbox" aria-hidden="true">
   <div class="card" role="dialog" aria-label="join from a phone">
-    <h3>Join from a phone</h3>
+    <h3>Watch on a phone</h3>
+    <div class="ways" id="qr-ways" role="tablist">
+      <button id="way-lan" role="tab">same Wi-Fi</button><button id="way-ap" role="tab">headset hotspot</button>
+    </div>
+    <p class="step" id="step-lan"></p>
     <p class="step" id="step-wifi">1 · scan to join <b id="qr-ssid"></b></p>
     <img id="qr-wifi" alt="Wi-Fi joining code" hidden>
     <p class="step" id="step-url">2 · scan again to open the stream</p>
@@ -362,6 +377,7 @@
   let mode = wantHls || !canRtc ? "hls" : "webrtc";
 
   let lastTime = -1, lastMove = Date.now(), restarts = 0, restarting = false;
+  let calmRtt = null;                        // the round trip when nothing is queueing
   let status = null, live = null, slowWhy = "", route = null;
   const net = { ms: null, rtt: null, jitter: null, via: "", lost: 0 };
 
@@ -486,6 +502,7 @@
   function adopt(s) {
     if (mode === "hls") { try { v.pause(); } catch (e) {} v.removeAttribute("src"); }
     mode = "webrtc"; live = s; slowWhy = ""; net.last = null; net.seen = Date.now();
+    net.rtt = calmRtt = null; net.via = "";             // what was normal on the old route says nothing here
     v.srcObject = s.stream;
     if (s.sink) { s.sink.srcObject = null; s.sink = null; }
     v.play().catch((e) => { if (e.name === "NotAllowedError") say("tap the video to start"); });
@@ -572,8 +589,8 @@
     if (!pair) all.forEach((r) => { if (r.type === "candidate-pair" && r.nominated && r.state === "succeeded") pair = r; });
     if (pair) {
       net.rtt = pair.currentRoundTripTime != null ? pair.currentRoundTripTime * 1000 : net.rtt;
-      const remote = all.get(pair.remoteCandidateId);
-      net.via = (remote && (remote.address || remote.ip)) || net.via;
+      const remote = all.get(pair.remoteCandidateId), via = (remote && (remote.address || remote.ip)) || net.via;
+      if (via !== net.via) { net.via = via; calmRtt = null; }
     }
     if (!video) {
       if (Date.now() - net.seen > 3000 && status && status.encoder) { net.seen = Date.now(); reconnect("connected but no picture"); }
@@ -590,10 +607,35 @@
       // the pieces a page can measure, plus what it cannot: picking the frame up and putting it on the
       // screen. scripts/latency_bench.py reads the true number out of the picture; the rest came to 38 ms.
       net.ms = encode + (net.rtt || 0) / 2 + net.jitter + decode + 38;
+    } else if (last && video.packetsReceived > last.packetsReceived + 20 && Date.now() - net.seen < 7000) {
+      // packets come through but no whole picture: the link is choked, not dead. A lower bitrate is on
+      // its way and brings a keyframe; reconnecting would only take longer.
+      if (!document.hidden) tellQuality({ freezes: 1 });
     } else if (Date.now() - net.seen > 3000 && status && status.encoder) {
       net.seen = Date.now();
+      if (!document.hidden) tellQuality({ freezes: 1 });  // a picture that died says more than any statistic
       reconnect("connected but no picture");
     }
+  }, 1000);
+
+  // ---------------------------------------------------------------- what this connection can take
+  // Every second the headset hears how the last one went and picks a bitrate that fits.
+  const viewerId = Math.random().toString(36).slice(2, 10);
+  let judged = null;
+  const tellQuality = (report) => fetch(qs("api/quality"), { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: viewerId, ...report }) }).catch(() => {});
+  setInterval(() => {
+    const now = net.last;
+    if (mode !== "webrtc" || !live || !now) { judged = null; return; }
+    const then = judged; judged = now;
+    if (!then || then.id !== now.id || now.timestamp <= then.timestamp || now.packetsReceived < then.packetsReceived) return;
+    const lost = Math.max(0, now.packetsLost - then.packetsLost), got = now.packetsReceived - then.packetsReceived;
+    if (net.rtt != null) calmRtt = calmRtt == null ? net.rtt : Math.min(net.rtt, calmRtt + 0.5);
+    tellQuality({ loss: lost / Math.max(1, lost + got),
+      kbps: ((now.bytesReceived || 0) - (then.bytesReceived || 0)) * 8 / (now.timestamp - then.timestamp),
+      // a tab in the background is throttled and freezes for reasons that are not the network's
+      freezes: document.hidden ? 0 : Math.max(0, (now.freezeCount || 0) - (then.freezeCount || 0)),
+      queue_ms: net.rtt != null ? Math.max(0, net.rtt - calmRtt) : 0 });
   }, 1000);
 
   // ---------------------------------------------------------------- mode
@@ -637,10 +679,13 @@
   }, 1000);
 
   // status polling doubles as the keep-alive for the on-demand encoder
+  let still = 0;
   function pollStatus() {
     fetch(qs("status?t=" + Date.now())).then((r) => r.json()).then((j) => {
       status = j;
-      if (j.fps < 5) say("VR is not rendering — put the headset on or start a game");
+      // capture starts with the first viewer, so one empty answer means nothing yet
+      still = j.fps < 5 ? still + 1 : 0;
+      if (still > 1) say("VR is not rendering — put the headset on or start a game");
       else if (v.currentTime > 0) say("");
       // the playlist keeps rolling from the last frames, so the server is the only honest clock
       const pic = j.picture || {};
@@ -717,7 +762,8 @@
     transport += "route     " + (way.label || "unknown") + (net.via && mode === "webrtc" ? "  " + net.via : "") + "\n";
     hud.innerHTML =
       "capture   <b>" + status.fps.toFixed(1) + "</b> fps\n" +
-      "encoder   " + (status.encoder ? "<b>on</b>" : "off") + "  " + (status.bitrate || "") + "  " + LAYOUT + "\n" +
+      "encoder   " + (status.encoder ? "<b>on</b>" : "off") + "  " + (status.quality_note && status.bitrate_now ? status.bitrate_now + " of " + status.bitrate + " (" + status.quality_note + ")"
+        : status.bitrate || "") + "  " + LAYOUT + "\n" +
       transport +
       "restarts  " + status.restarts + "  (player " + restarts + ")\n" +
       "picture   " + (status.picture && status.picture.age != null
@@ -872,7 +918,10 @@
     const height = v.videoHeight || 0;
     chipFps.textContent = (height ? height + "p" : (status.encoder ? "encoding" : "no signal")) +
                           (status.fps ? " · " + Math.round(status.fps) + " fps" : "");
-    chipRate.textContent = status.bitrate || "";
+    const reduced = !!(status.quality_note && status.bitrate_now);
+    chipRate.textContent = reduced ? status.bitrate_now + " ↓" : (status.bitrate || "");
+    chipRate.title = reduced ? "quality lowered: " + status.quality_note : "";
+    chipRate.classList.toggle("late", reduced);
     const late = mode === "hls" ? hlsDelay() : (live && net.ms != null ? net.ms / 1000 : null);
     chipAge.textContent = late == null ? "" :
       late < 1 ? Math.round(late * 1000) + " ms" : "≈ " + late.toFixed(1) + " s behind";
@@ -1001,59 +1050,67 @@
       p.innerHTML = '<span class="ap">hotspot on</span> · ' + info.ssid + " · " + info.band +
         (info.clients === 0 ? " · nobody connected yet" : " · " + info.clients + " connected");
     } else {
-      p.textContent = "No hotspot is running on this machine — SteamOS starts one when the radio is free. " +
-        "The stream still works over your normal network.";
+      p.textContent = "Scan a code and the stream opens, as long as the phone is on the headset's Wi-Fi.";
     }
     wrap.appendChild(p);
-    if (info && info.available) {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.id = "share-btn";
-      b.textContent = "show the joining code";
-      b.addEventListener("click", openShare);
-      wrap.appendChild(b);
-    }
+    const b = document.createElement("button");
+    b.type = "button";
+    b.id = "share-btn";
+    b.textContent = "show the code for a phone";
+    b.addEventListener("click", () => openShare("lan"));
+    wrap.appendChild(b);
     return wrap;
   }
 
-  async function openShare() {
-    const box = document.getElementById("qrbox");
-    const meta = document.getElementById("qr-meta");
-    box.classList.add("on");
-    box.setAttribute("aria-hidden", "false");
-    meta.textContent = "reading the hotspot…";
-    let info = shareInfo;
-    if (!info) {
-      try {
-        const res = await fetch(qs("api/hotspot"));
-        if (!res.ok) throw new Error("http " + res.status);
-        info = await res.json();
-      } catch (err) {
-        info = null;
-      }
-    }
-    const wifi = document.getElementById("qr-wifi");
-    const url = document.getElementById("qr-url");
-    const stepWifi = document.getElementById("step-wifi");
-    const stepUrl = document.getElementById("step-url");
-    document.getElementById("qr-ssid").textContent = info && info.ssid ? info.ssid : "";
-    if (!info || !info.available) {
-      stepWifi.hidden = stepUrl.hidden = wifi.hidden = url.hidden = true;
-      meta.textContent = "no hotspot to join";
-      return;
-    }
-    stepWifi.hidden = !drawQr(wifi, info.wifi_payload);
-    stepUrl.hidden = !drawQr(url, info.url);
-    wifi.hidden = stepWifi.hidden;
-    url.hidden = stepUrl.hidden;
-    const bits = [info.url];
-    if (info.mdns) bits.push(info.mdns);
-    bits.push("password " + info.password);
-    bits.push((info.hidden ? "hidden network" : info.ssid) + " · no internet");
-    meta.textContent = bits.join("\n");
+  // The address a phone should use: the headset's own Wi-Fi address first. The one in the location bar
+  // may be a tailnet name, which a guest's phone cannot open and which costs a detour when it can.
+  function shareUrl(kind) {
+    const list = ((route && route.addresses) || []).filter((a) => a.address.includes("."));
+    const hit = list.find((a) => a.kind === kind) || (kind === "lan" ? list.find((a) => a.kind === "usb") : null);
+    const host = hit ? hit.address : kind === "lan" ? location.hostname : null;
+    // the daemon's own port: this page may have come through a proxy or a forwarded one
+    const port = (shareInfo && shareInfo.port) || location.port;
+    return host ? qs("http://" + host + (port ? ":" + port : "") + "/") : null;
   }
 
+  async function openShare(way) {
+    const box = document.getElementById("qrbox");
+    if (!box.classList.contains("on")) padSel = -1;    // the selection starts over inside the card
+    const $ = (id) => document.getElementById(id);
+    box.classList.add("on");
+    box.setAttribute("aria-hidden", "false");
+    // asked every time: a hotspot comes and goes, and an old code would lead nowhere
+    shareInfo = await fetch(qs("api/hotspot")).then((r) => (r.ok ? r.json() : null)).catch(() => null) || shareInfo || {};
+    if (!route) await refreshRoute();
+    const ap = !!shareInfo.available;
+    const hotspot = ap && way === "ap";
+    $("qr-ways").hidden = !ap;                      // one way in needs no choice
+    $("way-lan").setAttribute("aria-selected", String(!hotspot));
+    $("way-ap").setAttribute("aria-selected", String(hotspot));
+    const wifi = $("qr-wifi"), url = $("qr-url");
+    const address = hotspot ? shareUrl("hotspot") || shareInfo.url : shareUrl("lan");
+    $("step-lan").hidden = hotspot;
+    $("step-lan").textContent = "";
+    $("step-lan").append("The phone has to be on ");
+    const net = document.createElement("b");
+    net.textContent = route && route.wifi ? "“" + route.wifi + "”" : "the headset's Wi-Fi";
+    $("step-lan").append(net, ". Then scan this with its camera.");
+    $("qr-ssid").textContent = shareInfo.ssid || "";
+    $("step-wifi").hidden = wifi.hidden = !(hotspot && drawQr(wifi, shareInfo.wifi_payload));
+    url.hidden = !drawQr(url, address);
+    $("step-url").hidden = !hotspot;
+    // what to type where there is no camera, such as on a television
+    const lines = [address];
+    if (!hotspot && shareInfo.mdns) lines.push(qs(shareInfo.mdns));
+    if (hotspot) lines.push("password " + shareInfo.password, (shareInfo.hidden ? "hidden network" : shareInfo.ssid) + " · no internet");
+    $("qr-meta").textContent = lines.join("\n");
+  }
+  document.getElementById("way-lan").addEventListener("click", () => openShare("lan"));
+  document.getElementById("way-ap").addEventListener("click", () => openShare("ap"));
+  document.getElementById("phone").addEventListener("click", () => openShare("lan"));
+
   function closeShare() {
+    padSel = -1; padPaint();
     const box = document.getElementById("qrbox");
     box.classList.remove("on");
     box.setAttribute("aria-hidden", "true");
@@ -1069,6 +1126,7 @@
     const fpsList = [30, 40, 60, 72, 90];
     if (!fpsList.includes(s.fps)) fpsList.push(s.fps);
     panelBody.appendChild(choice("fps", "frame rate", fpsList.sort((a, b) => a - b), s.fps));
+    if (s.height) panelBody.appendChild(choice("height", "lines — 1080 is sharper and wants 12 Mbit/s or more", lim.height.values, s.height));
     panelBody.appendChild(choice("layout", "layout", data.layouts, s.layout));
 
     panelBody.appendChild(section("Encoder"));
@@ -1076,7 +1134,7 @@
       1, s.threads, (v) => (Number(v) === 0 ? "auto" : v)));
     panelBody.appendChild(slider("nice", "priority — higher is kinder to the game",
       lim.nice.min, lim.nice.max, 1, s.nice, (v) => v));
-    panelBody.appendChild(toggle("adapt", "lower bitrate when the encoder cannot keep up", s.adapt));
+    panelBody.appendChild(toggle("adapt", "lower the quality while a connection is weak", s.adapt));
 
     panelBody.appendChild(section("Recording"));
     panelBody.appendChild(toggle("record", "record to disk", s.record));
@@ -1200,11 +1258,14 @@
 
   // While the settings panel is open the same d-pad walks its fields instead of the toolbar:
   // a panel you can open with Y but cannot touch is worse than no shortcut at all.
-  const barButtons = () => Array.from(document.querySelectorAll("#bar button"));
-  const padList = () => panel.classList.contains("on")
+  const shown = (el) => !el.disabled && el.offsetParent !== null;
+  const barButtons = () => Array.from(document.querySelectorAll("#bar button")).filter(shown);
+  const padList = () => document.getElementById("qrbox").classList.contains("on")
+    ? Array.from(document.querySelectorAll("#qrbox button")).filter(shown)
+    : panel.classList.contains("on")
     ? Array.from(document.querySelectorAll(
         "#panel-body input, #panel-body select, #panel-body button, #panel-apply, #panel-close"))
-        .filter((el) => !el.disabled && el.offsetParent !== null)
+        .filter(shown)
     : barButtons();
   function padPaint() {
     document.querySelectorAll(".padsel").forEach((el) => el.classList.remove("padsel"));
@@ -1212,9 +1273,9 @@
     if (list[padSel]) list[padSel].classList.add("padsel");
   }
   function padMove(step) {
+    setChromeHidden(false);            // a selection you cannot see is not a selection
     const list = padList();
     if (!list.length) return;
-    setChromeHidden(false);            // a selection you cannot see is not a selection
     padSel = padSel < 0 ? (step > 0 ? 0 : list.length - 1)
                         : (padSel + step + list.length) % list.length;
     padPaint();
@@ -1240,8 +1301,8 @@
       return;
     }
     if (name === "back") {
+      if (document.getElementById("qrbox").classList.contains("on")) return closeShare();   // the top one first
       if (panel.classList.contains("on")) return closePanel();
-      if (document.getElementById("qrbox").classList.contains("on")) return closeShare();
       padSel = -1; padPaint(); return;
     }
     if (name === "X") return clipNow();
@@ -1316,12 +1377,13 @@
     if (e.key === "g") gazeSet(!gazeOn);
     if (e.key === "s") document.getElementById("settings").click();
     if (e.key === "k") clipNow();
+    if (e.key === "p") openShare("lan");
     if (e.key === "ArrowLeft") { e.preventDefault(); padMove(-1); }
     if (e.key === "ArrowRight") { e.preventDefault(); padMove(1); }
     if (e.key === "ArrowUp") { e.preventDefault(); nudgeVolume(+0.05); }
     if (e.key === "ArrowDown") { e.preventDefault(); nudgeVolume(-0.05); }
     if (e.key === "Enter" && padSel >= 0) {
-      const target = document.querySelectorAll("#bar button")[padSel];
+      const target = barButtons()[padSel];
       if (target) { e.preventDefault(); target.click(); setChromeHidden(false); }
     }
     if (e.key === "Escape") {
