@@ -60,6 +60,8 @@ def test_installs_without_a_compiler(machine):
     (name, value), = manifest["enable_environment"].items()
     assert f"Environment={name}={value}" in drop_in
     assert "enable streamframe.service" in calls.read_text()
+    # an update has to reach a daemon that is already running, after its files are in place
+    assert calls.read_text().rindex("try-restart streamframe.service") > calls.read_text().index("daemon-reload")
 
 
 def test_installing_again_is_an_update(machine):

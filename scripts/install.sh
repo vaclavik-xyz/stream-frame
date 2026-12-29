@@ -173,6 +173,9 @@ fi
 run systemctl --user daemon-reload
 run systemctl --user enable streamframe.service
 [[ $WITH_MEDIAMTX -eq 1 ]] && run systemctl --user enable mediamtx.service
+# an update: whatever is running now still runs the old files. Stopped services stay stopped.
+run systemctl --user try-restart streamframe.service
+[[ $WITH_MEDIAMTX -eq 1 ]] && run systemctl --user try-restart mediamtx.service
 
 cat <<EOF
 

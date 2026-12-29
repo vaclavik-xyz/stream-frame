@@ -321,8 +321,9 @@ def test_a_request_that_is_not_http_gets_an_answer(server, capfd):
     base, _, _ = server
     with socket.create_connection(("127.0.0.1", int(base.rsplit(":", 1)[1])), timeout=3) as conn:
         conn.sendall(b"\x16\x03\x01 what is this\r\n\r\n")
-        answer = conn.recv(200)
-    time.sleep(0.2)
+        answer = b""
+        while chunk := conn.recv(4096):               # until the server hangs up; the page comes in pieces
+            answer += chunk
     assert b"400" in answer and "Traceback" not in capfd.readouterr().err
 
 
