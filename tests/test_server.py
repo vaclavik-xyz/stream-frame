@@ -83,27 +83,38 @@ def test_unknown_layout_is_an_error():
 # --------------------------------------------------------------- encoder
 
 
-def test_build_cmd_hls_only():
-    cfg = vs.Config(hls_dir="/tmp/x", rtsp_url=None, bitrate="4M", fps=60)
-    cmd = vs.Encoder(cfg, vs.FrameRing("/nonexistent")).build_cmd(1440, 1440, 5)
+def encoder(cfg):
+    return vs.Encoder(cfg, vs.FrameRing("/nonexistent"))
+
+
+def after(cmd, flag):
+    return cmd[cmd.index(flag) + 1]
+
+
+def test_mux_cmd_writes_the_playlist():
+    cfg = vs.Config(hls_dir="/tmp/x", bitrate="4M", fps=60)
+    cmd = encoder(cfg).mux_cmd(5, 0.0)
     assert cmd[-1] == "/tmp/x/live.m3u8"
-    last_f = len(cmd) - 1 - cmd[::-1].index("-f")
-    assert cmd[last_f + 1] == "hls"
-    assert "tee" not in cmd
-    assert cmd[cmd.index("-start_number") + 1] == "5"
-    assert cmd[cmd.index("-bufsize") + 1] == str(8 * 1024 * 1024)
+    assert cmd[len(cmd) - 1 - cmd[::-1].index("-f") + 1] == "hls"
+    assert "tee" not in cmd and after(cmd, "-start_number") == "5"
+    assert after(cmd, "-c:v") == "copy"                   # one encode, however many outputs
 
 
-def test_build_cmd_tee_has_both_outputs():
-    cfg = vs.Config(hls_dir="/tmp/x", rtsp_url="rtsp://127.0.0.1:8554/vr", fps=60)
-    cmd = vs.Encoder(cfg, vs.FrameRing("/nonexistent")).build_cmd(1440, 1440, 0)
-    assert "tee" in cmd and cmd[cmd.index("tee") - 1] == "-f"
-    spec = cmd[-1]
-    hls_part, rtsp_part = spec.split("|")
-    assert "[f=hls:" in hls_part and "hls_segment_filename=/tmp/x/live%d.ts" in hls_part
-    assert hls_part.endswith("/tmp/x/live.m3u8")
-    assert "[f=rtsp:onfail=ignore:rtsp_transport=tcp]" in rtsp_part
-    assert rtsp_part.endswith("rtsp://127.0.0.1:8554/vr")
+def test_video_cmd_serves_the_live_path_and_the_muxer():
+    cfg = vs.Config(bitrate="4M", fps=60)
+    cmd = encoder(cfg).video_cmd(1440, 1440, 0.0, 5004)
+    live, copy = cmd[-1].split("|")
+    assert live.startswith("[f=rtp:") and "rtp://127.0.0.1:5004?" in live
+    assert copy.startswith("[f=mpegts:") and copy.endswith("pipe:1")
+    # a dead muxer must not take the live picture with it, a slow one must not hold it up
+    assert "onfail=ignore" in live and "onfail=ignore" in copy
+    assert "use_fifo=0" in live and after(cmd, "-use_fifo") == "1"
+    assert after(cmd, "-bufsize") == str(8 * 1024 * 1024)
+
+
+def test_video_cmd_without_webrtc_only_feeds_the_muxer():
+    cmd = encoder(vs.Config(rtsp_url="")).video_cmd(1440, 720, 0.0, None)
+    assert "rtp://" not in cmd[-1] and cmd[-1].endswith("pipe:1")
 
 
 def test_segment_numbers_keep_growing(tmp_path):
@@ -266,7 +277,7 @@ class FakeRing:
 
 @pytest.fixture()
 def server(tmp_path):
-    cfg = vs.Config(hls_dir=str(tmp_path), page="<html>page __TOKEN__ __WEBRTC__</html>")
+    cfg = vs.Config(hls_dir=str(tmp_path), page="<html>page __TOKEN__</html>")
     enc = FakeEncoder()
     vs.Handler.cfg, vs.Handler.enc, vs.Handler.ring = cfg, enc, FakeRing()
     vs.Handler.runtime = vs.Runtime(cfg, enc, FakeRing())
@@ -417,49 +428,128 @@ def test_sigterm_exits_promptly(tmp_path):
 # --------------------------------------------------------------- audio
 
 
-def test_build_cmd_without_audio_has_no_extra_input():
-    cfg = vs.Config(hls_dir="/tmp/x", audio="")
-    cmd = vs.Encoder(cfg, vs.FrameRing("/nonexistent")).build_cmd(1440, 720, 0)
+def test_mux_cmd_without_audio_has_no_extra_input():
+    cmd = encoder(vs.Config(hls_dir="/tmp/x")).mux_cmd(0, 0.0)
     assert "pulse" not in cmd and "1:a" not in cmd
 
 
-def test_build_cmd_with_audio_adds_pulse_input_and_aac(monkeypatch):
-    monkeypatch.setattr(vs, "libopus_available", lambda: False)   # old ffmpeg: AAC everywhere
-    cfg = vs.Config(hls_dir="/tmp/x", audio="auto")
-    cmd = vs.Encoder(cfg, vs.FrameRing("/nonexistent")).build_cmd(1440, 720, 0, "alsa_out.monitor")
-    assert "pulse" in cmd and cmd[cmd.index("pulse") + 2] == "alsa_out.monitor"
-    assert cmd[cmd.index("-map") + 1] == "0:v"
-    assert cmd.count("-map") == 2 and "1:a" in cmd
-    assert cmd[cmd.index("-c:a") + 1] == "aac"
-    assert "128k" in cmd
-    # no split, so every slave still takes every stream
-    assert cmd[-1].count("|") == 1 and "select=" not in cmd[-1]
+def test_playlist_gets_aac_and_webrtc_gets_opus():
+    """WebRTC drops AAC on the floor and HLS players want nothing else."""
+    cmd = encoder(vs.Config(hls_dir="/tmp/x")).mux_cmd(0, 0.0, "spk.monitor", 5006)
+    assert cmd[cmd.index("-i", cmd.index("pulse")) + 1] == "spk.monitor"
+    live, files = cmd[:cmd.index("rtp") + 2], cmd[cmd.index("rtp") + 2:]
+    assert after(live, "-c:a") == "libopus" and live[-1].startswith("rtp://127.0.0.1:5006")
+    assert "0:v" not in live                                # the sound output waits for no picture
+    assert after(files, "-c:a") == "aac" and files.count("-map") == 2
 
 
-def test_build_cmd_splits_audio_so_webrtc_gets_opus(monkeypatch):
-    """WebRTC drops AAC on the floor: the RTSP slave has to carry Opus, HLS has to keep AAC."""
-    monkeypatch.setattr(vs, "libopus_available", lambda: True)
-    cfg = vs.Config(hls_dir="/tmp/x", audio="auto")
-    cmd = vs.Encoder(cfg, vs.FrameRing("/nonexistent")).build_cmd(1440, 720, 0, "alsa_out.monitor")
-    assert cmd[cmd.index("-c:a:0") + 1] == "aac" and cmd[cmd.index("-b:a:0") + 1] == "128k"
-    assert cmd[cmd.index("-c:a:1") + 1] == "libopus" and cmd[cmd.index("-b:a:1") + 1] == "96k"
-    assert cmd.count("-map") == 3                      # v, aac, opus
-    hls, rtsp = cmd[-1].split("|")
-    assert "select=0,1" in hls and "live.m3u8" in hls  # video + AAC
-    assert "select=0,2" in rtsp and "8554/vr" in rtsp  # video + Opus
+def test_no_opus_without_webrtc():
+    cmd = encoder(vs.Config(hls_dir="/tmp/x")).mux_cmd(0, 0.0, "spk.monitor", None)
+    assert "libopus" not in cmd and after(cmd, "-c:a") == "aac"
 
 
-def test_build_cmd_does_not_split_without_webrtc(monkeypatch):
-    monkeypatch.setattr(vs, "libopus_available", lambda: True)
-    cfg = vs.Config(hls_dir="/tmp/x", audio="auto", rtsp_url=None)
-    cmd = vs.Encoder(cfg, vs.FrameRing("/nonexistent")).build_cmd(1440, 720, 0, "spk.monitor")
-    assert "-c:a" in cmd and cmd[cmd.index("-c:a") + 1] == "aac"
-    assert "libopus" not in cmd and "select=" not in cmd[-1]
+def test_frames_are_stamped_with_the_clock_not_numbered():
+    """-r numbered frames 1/60 s apart; 55 arriving per second made the picture fall behind the sound,
+    and the browser hid that by delaying everything a little more every second."""
+    cmd = encoder(vs.Config(fps=60)).video_cmd(1440, 720, 0.0, 5004)
+    assert "-r" not in cmd and after(cmd, "-framerate") == "60"
+    assert "RTCTIME" in after(cmd, "-vf") and after(cmd, "-fps_mode") == "passthrough"
+
+
+def test_sound_and_picture_count_from_the_same_moment():
+    enc, epoch = encoder(vs.Config(hls_dir="/tmp/x")), 1798572000.25
+    video, mux = enc.video_cmd(1440, 720, epoch, 5004), enc.mux_cmd(0, epoch, "spk.monitor", 5006)
+    assert int(re.search(r"RTCTIME-(\d+)", after(video, "-vf")).group(1)) == int(epoch * 1e6)
+    assert float(after(mux, "-itsoffset")) == -epoch and "-copyts" in mux
+    assert "mpegts_copyts=1" in video[-1]
+
+
+def test_sound_is_read_in_small_pieces():
+    cmd = encoder(vs.Config(hls_dir="/tmp/x")).mux_cmd(0, 0.0, "spk.monitor", 5006)
+    assert int(after(cmd, "-fragment_size")) <= 48000 * 4 // 50        # 20 ms at the most
+
+
+class PipeProc:
+    """An ffmpeg that only remembers when it was handed what."""
+
+    def __init__(self):
+        self.got, self.stdin, self.returncode = [], self, None
+        self.closed = False
+
+    def write(self, data):
+        self.got.append((time.monotonic(), bytes(data[:4])))
+
+    def close(self):
+        self.closed = True
+
+    def poll(self):
+        return None
+
+    def wait(self, timeout=None):
+        return 0
+
+
+def run_feeder(cfg, ring_path, act):
+    ring = vs.FrameRing(str(ring_path))
+    assert ring.open()
+    enc, proc = vs.Encoder(cfg, ring), PipeProc()
+    enc._want.set()
+    out = {}
+    worker = threading.Thread(target=lambda: out.update(rc=enc._feed(proc, 8 * 4 * 4)))
+    worker.start()
+    try:
+        act()
+    finally:
+        enc._shutdown.set()
+        worker.join(timeout=3)
+    assert not worker.is_alive()
+    return proc, enc, out
+
+
+def test_a_new_frame_is_written_at_once_and_only_once(ring_file):
+    path, slot = ring_file
+    landed = []
+
+    def act():
+        for seq in range(1, 9):
+            put_frame(path, slot, seq % 3, seq, seq)
+            landed.append(time.monotonic())
+            time.sleep(0.03)
+
+    proc, _, _ = run_feeder(vs.Config(fps=60), path, act)
+    firsts = {}
+    for at, head in proc.got:
+        firsts.setdefault(head[0], []).append(at)
+    assert all(len(firsts[seq]) == 1 for seq in range(1, 8))       # no duplicates while frames arrive
+    waits = sorted(firsts[seq][0] - landed[seq - 1] for seq in range(1, 8))
+    assert waits[len(waits) // 2] < 0.012                          # used to be up to a whole 60 Hz tick
+
+
+def test_a_still_picture_is_repeated_slowly(ring_file):
+    path, slot = ring_file
+    put_frame(path, slot, 1, 1, 7)
+    proc, _, _ = run_feeder(vs.Config(fps=60), path, lambda: time.sleep(0.65))
+    assert 4 <= len(proc.got) <= 9                                 # 39 full encodes of nothing before
+
+
+def test_a_ring_with_another_size_restarts_the_encoder(ring_file, monkeypatch):
+    path, _ = ring_file
+    enc_ring = {}
+
+    def act():
+        path.unlink()
+        write_ring(path, 16, 4)
+        enc_ring["at"] = time.monotonic()
+        time.sleep(2.6)
+
+    _, enc, out = run_feeder(vs.Config(fps=60), path, act)
+    assert out["rc"] == 0
 
 
 def test_audio_input_accepts_a_test_tone():
     assert vs.audio_input_args("lavfi:sine=frequency=440") == ["-f", "lavfi", "-i", "sine=frequency=440"]
-    assert vs.audio_input_args("alsa.monitor") == ["-f", "pulse", "-i", "alsa.monitor"]
+    tap = vs.audio_input_args("alsa.monitor")
+    assert after(tap, "-f") == "pulse" and tap[-2:] == ["-i", "alsa.monitor"]
 
 
 def test_resolve_audio_off_and_auto(monkeypatch):
@@ -499,19 +589,12 @@ def test_source_rejects_nonsense():
         vs.build_config(["--source", "hdmi0", "--rtsp-url", ""])
 
 
-def test_build_cmd_for_device_has_no_rawvideo():
-    cfg = vs.Config(hls_dir="/tmp/x", source="v4l2:/dev/video99", layout="passthrough",
-                    rtsp_url="")
-    cmd = vs.Encoder(cfg, vs.FrameRing("/nonexistent")).build_cmd(0, 0, 3)
+def test_video_cmd_for_device_has_no_rawvideo():
+    cfg = vs.Config(source="v4l2:/dev/video99", layout="passthrough")
+    cmd = encoder(cfg).video_cmd(0, 0, 0.0, 5004)
     assert "v4l2" in cmd and "/dev/video99" in cmd
     assert "rawvideo" not in cmd and "bgra" not in cmd
-    assert cmd[cmd.index("-start_number") + 1] == "3"
-    assert "scale=-2:720" in cmd[cmd.index("-vf") + 1]
-
-    cfg.rtsp_url = "rtsp://127.0.0.1:8554/vr"
-    tee_cmd = vs.Encoder(cfg, vs.FrameRing("/nonexistent")).build_cmd(0, 0, 3)
-    assert "tee" in tee_cmd and "start_number=3" in tee_cmd[-1]
-    assert "rawvideo" not in tee_cmd
+    assert "scale=-2:720" in after(cmd, "-vf")
 
 
 def test_device_session_starts_and_stops(tmp_path, monkeypatch):
@@ -519,8 +602,8 @@ def test_device_session_starts_and_stops(tmp_path, monkeypatch):
     dev.write_bytes(b"")
     cfg = vs.Config(hls_dir=str(tmp_path / "hls"), source=f"v4l2:{dev}", layout="passthrough")
     enc = vs.Encoder(cfg, vs.FrameRing("/nonexistent"))
-    monkeypatch.setattr(enc, "build_cmd",
-                        lambda *a, **k: [sys.executable, "-c", "import time; time.sleep(60)"])
+    for part in ("video_cmd", "mux_cmd"):
+        monkeypatch.setattr(enc, part, lambda *a, **k: [sys.executable, "-c", "import time; time.sleep(60)"])
     enc.ensure()
     for _ in range(50):
         time.sleep(0.1)
@@ -681,22 +764,17 @@ def test_ring_refuses_a_frame_overwritten_during_the_copy(ring_file, monkeypatch
 # --------------------------------------------------------------- recording
 
 
-def test_build_cmd_records_mp4_as_an_extra_tee_slave(tmp_path):
+def test_recording_is_one_more_output_of_the_muxer(tmp_path):
     rec = tmp_path / "rec"
-    cfg = vs.Config(rtsp_url="", record=str(rec))
-    cmd = vs.Encoder(cfg, vs.FrameRing("/nonexistent")).build_cmd(1440, 720, 0)
-    assert "-f" in [cmd[i] for i in range(len(cmd) - 1) if cmd[i + 1] == "tee"]
-    tee = cmd[-1]
-    assert "[f=hls:" in tee and "[f=segment:" in tee
-    assert "segment_format=mp4" in tee
-    assert str(rec) + "/rec-" in tee and "%03d.mp4" in tee
+    cmd = encoder(vs.Config(record=str(rec))).mux_cmd(0, 0.0)
+    assert cmd[len(cmd) - 1 - cmd[::-1].index("-f") + 1] == "tee"
+    assert "[f=hls:" in cmd[-1] and "[f=segment:" in cmd[-1] and "segment_format=mp4" in cmd[-1]
+    assert str(rec) + "/rec-" in cmd[-1] and "%03d.mp4" in cmd[-1]
     assert rec.is_dir()                       # created before ffmpeg is spawned
 
 
-def test_build_cmd_without_record_has_no_mp4_slave():
-    cfg = vs.Config(rtsp_url="")
-    cmd = vs.Encoder(cfg, vs.FrameRing("/nonexistent")).build_cmd(1440, 720, 0)
-    assert "tee" not in cmd and "%03d.mp4" not in " ".join(cmd)
+def test_no_recording_means_no_mp4():
+    assert "%03d.mp4" not in " ".join(encoder(vs.Config()).mux_cmd(0, 0.0))
 
 
 def test_record_dir_understands_off_auto_and_paths(tmp_path):
@@ -782,9 +860,9 @@ def test_ring_age_is_none_before_the_first_frame(ring_file):
 # --------------------------------------------------------------- cpu budget
 
 
-def test_build_cmd_honours_the_thread_limit():
+def test_video_cmd_honours_the_thread_limit():
     cfg = vs.Config(rtsp_url="", threads=3)
-    cmd = vs.Encoder(cfg, vs.FrameRing("/nonexistent")).build_cmd(1440, 720, 0)
+    cmd = vs.Encoder(cfg, vs.FrameRing("/nonexistent")).video_cmd(1440, 720, 0.0, 5004)
     assert cmd[cmd.index("-threads") + 1] == "3"
 
 
@@ -801,34 +879,27 @@ def test_bitrate_downgrade_stays_close_to_the_original():
         assert 0.65 * original <= shrunk <= 0.75 * original
 
 
-def test_shutdown_closes_stdin_and_waits_before_terminating():
-    """A SIGTERM straight away left the last MP4 chunk without its index."""
-    class FakeProc:
-        def __init__(self):
-            self.stdin = open(os.devnull, "rb")
-            self.stdin_closed = False
-            self.terminated = False
-            self.waited = []
-
-        def poll(self):
-            return None
-
-        def wait(self, timeout=None):
-            self.waited.append(timeout)
-            return 0
-
-        def terminate(self):
-            self.terminated = True
-
-    enc = vs.Encoder(vs.Config(rtsp_url=""), vs.FrameRing("/nonexistent"))
-    proc = FakeProc()
-    enc._proc = proc
-    closed = []
-    proc.stdin = type("S", (), {"close": lambda self: closed.append(True)})()
+def test_shutdown_lets_the_muxer_finish_its_files(ring_file, tmp_path, monkeypatch):
+    """An MP4 without its index is lost. The muxer has a sound input that never ends, so it has to be
+    told to stop, and the daemon must not exit before it is done."""
+    path, _ = ring_file
+    done = tmp_path / "done"
+    enc = vs.Encoder(vs.Config(rtsp_url="", hls_dir=str(tmp_path / "hls"), nice=0), vs.FrameRing(str(path)))
+    monkeypatch.setattr(enc, "video_cmd", lambda *a: [
+        sys.executable, "-c", "import sys; sys.stdin.buffer.read()"])
+    monkeypatch.setattr(enc, "mux_cmd", lambda *a: [sys.executable, "-c", (
+        "import signal, sys, time\n"
+        f"def bye(*_): time.sleep(0.5); open({str(done)!r}, 'w').close(); sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, bye)\nprint('up', file=sys.stderr, flush=True)\ntime.sleep(60)")])
+    enc.ensure()
+    for _ in range(50):
+        time.sleep(0.1)
+        if enc.frames > 1:
+            break
+    time.sleep(0.5)                           # let the fake muxer install its handler
+    assert enc.alive()
     enc.shutdown()
-    assert closed == [True]              # EOF is the clean stop
-    assert proc.waited                  # and we wait for ffmpeg to write its index
-    assert proc.terminated is False
+    assert done.exists() and not enc.alive()
 
 
 def test_recordings_marks_the_chunk_that_is_still_written(server, tmp_path):
@@ -856,6 +927,95 @@ def post(url, payload, timeout=5):
             return r.status, json.loads(r.read())
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read())
+
+
+# --------------------------------------------------------------- other people's web pages
+
+
+def test_no_other_site_may_read_our_answers(server):
+    """"*" let any page open in a browser on this network read the hotspot password."""
+    base, _, _ = server
+    for path in ("/api/hotspot", "/api/settings", "/status", "/gaze"):
+        _, _, headers = get(base + path, headers={"Origin": "http://evil.example"})
+        assert "Access-Control-Allow-Origin" not in headers, path
+
+
+@pytest.mark.parametrize("path", ["/api/settings", "/api/clip", "/whep"])
+def test_no_other_site_may_change_anything(server, path):
+    base, cfg, _ = server
+    before = cfg.gaze
+    code, _, _ = get(base + path, method="POST", headers={"Origin": "http://evil.example"})
+    assert code == 403 and cfg.gaze == before
+
+
+def test_the_page_itself_may(server):
+    base, _, _ = server
+    req = urllib.request.Request(base + "/api/settings", data=b'{"gaze": false}', method="POST",
+                                 headers={"Origin": base, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=5) as r:
+        assert r.status == 200
+
+
+# --------------------------------------------------------------- webrtc handshake
+
+
+@pytest.fixture()
+def fake_mediamtx(server):
+    seen = []
+
+    class Mtx(vs.http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.append(("POST", self.path, self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(201)
+            self.send_header("Content-Type", "application/sdp")
+            self.send_header("Location", "/vr/whep/1234-abcd")
+            self.send_header("Content-Length", "6")
+            self.end_headers()
+            self.wfile.write(b"answer")
+
+        def do_DELETE(self):
+            seen.append(("DELETE", self.path, b""))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_):
+            pass
+
+    srv = vs.Server(("127.0.0.1", 0), Mtx)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    server[1].webrtc_url = f"http://127.0.0.1:{srv.server_address[1]}/vr"
+    yield seen
+    srv.shutdown()
+    srv.server_close()
+
+
+def test_whep_goes_through_the_daemon(server, fake_mediamtx):
+    base, _, enc = server
+    req = urllib.request.Request(base + "/whep", data=b"offer", method="POST",
+                                 headers={"Content-Type": "application/sdp"})
+    with urllib.request.urlopen(req, timeout=5) as r:
+        assert (r.status, r.read(), r.headers["Location"]) == (201, b"answer", "/whep/1234-abcd")
+    assert enc.calls                                       # a viewer wakes the encoder
+    assert get(base + "/whep/1234-abcd", method="DELETE")[0] == 200
+    assert fake_mediamtx == [("POST", "/vr/whep", b"offer"), ("DELETE", "/vr/whep/1234-abcd", b"")]
+    assert get(base + "/whep/../../v3/config", method="DELETE")[0] == 404
+
+
+def test_whep_needs_the_token(server, fake_mediamtx):
+    base, cfg, _ = server
+    cfg.token = "tajne"
+    assert get(base + "/whep", method="POST")[0] == 401
+    assert get(base + "/whep/1234", method="DELETE")[0] == 401
+    assert fake_mediamtx == []
+
+
+def test_whep_says_when_there_is_no_webrtc_server(server):
+    base, cfg, _ = server
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        cfg.webrtc_url = f"http://127.0.0.1:{s.getsockname()[1]}/vr"
+    assert get(base + "/whep", method="POST")[0] == 502    # the player falls back at once, no waiting
 
 
 def test_settings_get_publishes_ranges_and_current_values(server):

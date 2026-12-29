@@ -10,6 +10,8 @@ Routes
     /live.m3u8     HLS playlist          /liveN.ts  HLS segments (with Range support)
     /status        JSON: capture fps, encoder state, restarts, viewers
     /healthz       200 while the daemon is alive
+    /whep          WebRTC handshake, passed on to MediaMTX
+    /api/route     how this viewer is connected (same Wi-Fi, hotspot, tailnet, relay)
     /wake          starts the encoder (used by MediaMTX runOnDemand, unauthenticated)
     /log?e=<text>  client telemetry from the player page
 
@@ -37,12 +39,15 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs, urlparse
 
 import clip as clips
 import hotspot
+import network
+import rtsp_push
 import settings as prefs
 from gaze import EyeSource, GazeRecorder
 
@@ -56,6 +61,11 @@ SLOTS = 3
 SLOT_HDR = 16
 
 RTSP_PATH = "vr"
+
+HLS_FLAGS = "delete_segments+omit_endlist+independent_segments+program_date_time"
+
+POLL_INTERVAL = 0.001             # how often the feeder looks for a new frame; adds half of it to the delay
+STILL_INTERVAL = 0.1              # repeat the last frame this often while the compositor presents nothing
 
 # layout presets: what the compositor presents -> what a TV wants to see
 BEACON_MAX_BYTES = 1 << 20        # rotate the client telemetry log at 1 MiB
@@ -188,18 +198,21 @@ class Config:
     record_limit: str = "20G"          # oldest files are pruned past this
     shm: str = "/dev/shm/streamframe_frames"
     hls_dir: str = "/tmp/streamframe-hls"
-    hls_time: int = 2
-    hls_window: int = 8
+    hls_time: int = 1
+    hls_window: int = 16
     clip_window: float = 90.0          # seconds of history kept aside so a clip can reach back
     idle: float = 120.0
     audio: str = ""                    # "" = off, "auto" = default sink monitor, or a pulse source
     rtsp_url: str | None = "rtsp://127.0.0.1:8554/vr"
     mediamtx_api: str = "http://127.0.0.1:9997"
-    webrtc_url: str = ""               # shown on the page, e.g. http://host:8889/vr
+    webrtc_url: str = ""               # MediaMTX's WebRTC page when it is not on this machine
     token: str = ""
     settings: str = "auto"             # where verified settings are stored; "" turns persistence off
     verbose: bool = False
     page: str = field(default="")
+
+    def whep_url(self) -> str:
+        return (self.webrtc_url or f"http://127.0.0.1:8889/{RTSP_PATH}").rstrip("/") + "/whep"
 
     def v4l2_device(self) -> str | None:
         """Device path when the source is a kernel/gstreamer video node, else None."""
@@ -415,6 +428,12 @@ class Encoder:
         self._lock = threading.RLock()
         self._thread: threading.Thread | None = None
         self._proc: subprocess.Popen | None = None
+        self._mux: subprocess.Popen | None = None
+        self._push: rtsp_push.Publisher | None = None
+        self._mute_until = 0.0
+        self._sound = False
+        self._over = threading.Event()        # set while no session is running
+        self._over.set()
         self.frames = 0            # frames pushed since daemon start
         self.restarts = 0          # consecutive fast failures
         self.sessions = 0          # encoder sessions started
@@ -438,47 +457,41 @@ class Encoder:
         return self._want.is_set()
 
     def stop(self, wait: float = 0.0) -> None:
-        """Idle stop: the feeder notices the cleared flag and closes its own pipe."""
+        """Idle stop: the feeder notices the cleared flag and closes its own pipe.
+
+        Returns once the whole session is over, files included, or after `wait` seconds.
+        """
         with self._lock:
             self._want.clear()
             proc = self._proc
-        if proc is None:
+        if proc is None or self._over.wait(wait):
             return
-        deadline = time.time() + wait
-        while time.time() < deadline:
-            if proc.poll() is not None:
-                return
-            time.sleep(0.05)
         if proc.poll() is None:
             proc.terminate()                  # feeder sees the broken pipe and exits
 
     def shutdown(self) -> None:
-        """Stop ffmpeg *cleanly*: an MP4 chunk only becomes playable when its index is written.
+        """Stop *cleanly*: an MP4 chunk only becomes playable when its index is written.
 
-        Closing stdin is the polite stop (the feeder does the same when the idle timer expires): ffmpeg
-        sees EOF, flushes every muxer, writes the moov atom and exits 0. A SIGTERM straight away used to
-        leave the last chunk unreadable, and killing it after three seconds took the index with it.
+        The session thread does the polite stop by itself (closes the frame pipe, lets ffmpeg flush, then
+        ends the muxer), so this only has to wait for it. Leaving earlier would orphan the muxer in the
+        middle of a chunk.
         """
         with self._lock:
             self._shutdown.set()
             self._want.set()
-            proc = self._proc
-        if proc and proc.poll() is None:
-            try:
-                if proc.stdin:
-                    proc.stdin.close()
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=8)
-                return
-            except subprocess.TimeoutExpired:
-                pass
-            proc.terminate()
-            try:
-                proc.wait(timeout=4)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            thread = self._thread
+        if thread is None or thread is threading.current_thread():
+            return
+        thread.join(timeout=6)
+        if thread.is_alive():
+            with self._lock:
+                stuck = [p for p in (self._proc, self._mux) if p is not None]
+            for proc in stuck:
+                proc.terminate()
+            thread.join(timeout=2)
+            for proc in stuck:
+                if proc.poll() is None:
+                    proc.kill()
 
     def alive(self) -> bool:
         with self._lock:
@@ -492,9 +505,11 @@ class Encoder:
         self.stop(wait=4.0)
         self.ensure()
 
-    # -- command line -------------------------------------------------------
-    def build_cmd(self, width: int, height: int, start_no: int,
-                  audio: str | None = None) -> list[str]:
+    # -- command lines ------------------------------------------------------
+    # Two processes, one encode. The first turns frames into H.264 and does nothing else, so the live
+    # picture depends on nothing but itself. The second takes a copy of that H.264, adds the sound and
+    # looks after everything with a file at the end of it.
+    def video_cmd(self, width: int, height: int, epoch: float, rtp_port: int | None) -> list[str]:
         cfg = self.cfg
         device = cfg.v4l2_device()
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostats",
@@ -503,69 +518,69 @@ class Encoder:
             # SteamVR's own v4l2loopback node: already flat, already composed, no layer involved
             cmd += ["-f", "v4l2", "-framerate", str(cfg.fps), "-i", device]
         else:
-            cmd += ["-f", "rawvideo", "-pix_fmt", "bgra", "-s", f"{width}x{height}",
-                    "-r", str(cfg.fps), "-i", "-"]
-        if audio:
-            cmd += audio_input_args(audio)
-        vf = cfg.filter_chain(width)
-        if vf:
-            cmd += ["-vf", vf]
+            # -framerate only names the nominal rate for rate control. The time of each frame is taken
+            # from the clock (see wall_clock_filter): numbering frames 1/60 s apart made the video run
+            # slow whenever fewer than 60 arrived, the browser delayed everything to keep the sound in
+            # sync, and the delay grew for as long as somebody watched.
+            cmd += ["-probesize", "32", "-analyzeduration", "0", "-f", "rawvideo", "-pix_fmt", "bgra",
+                    "-s", f"{width}x{height}", "-framerate", str(cfg.fps), "-i", "-"]
+        vf = ",".join(filter(None, [wall_clock_filter(epoch), cfg.filter_chain(width)]))
+        cmd += ["-vf", vf, "-fps_mode", "passthrough"]
         if cfg.threads:
             cmd += ["-threads", str(cfg.threads)]
         cmd += ["-c:v", "libx264", "-preset", cfg.preset, "-tune", "zerolatency",
                 "-maxrate", cfg.bitrate, "-bufsize", str(mem_suffix(cfg.bitrate) * 2),
                 "-g", str(max(1, cfg.fps // 2)), "-b:v", cfg.bitrate, "-pix_fmt", "yuv420p"]
+        copy = "f=mpegts:mpegts_copyts=1:flush_packets=1"
+        if rtp_port is None:
+            return cmd + ["-f", "tee", "-map", "0:v", f"[{copy}]pipe:1"]
+        # 1200 bytes fit every path a viewer can come from, including a tunnel; onfail=ignore because
+        # losing the recording must not take the live picture with it, nor the other way round. The copy
+        # goes through a queue of its own (use_fifo): the muxer reads in fits and starts while it waits
+        # for sound, and a full pipe would hold up the live packets behind it.
+        return cmd + ["-use_fifo", "1", "-fifo_options", "queue_size=600:drop_pkts_on_overflow=1",
+                      "-f", "tee", "-map", "0:v",
+                      f"[f=rtp:use_fifo=0:onfail=ignore:payload_type={rtsp_push.VIDEO_PT}]"
+                      f"rtp://127.0.0.1:{rtp_port}?pkt_size=1200|[{copy}:onfail=ignore]pipe:1"]
+
+    def mux_cmd(self, start_no: int, epoch: float, audio: str | None = None,
+                opus_port: int | None = None) -> list[str]:
+        cfg = self.cfg
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostats", "-copyts",
+               "-probesize", "200000", "-fflags", "nobuffer", "-f", "mpegts", "-i", "pipe:0"]
+        maps = ["-map", "0:v"]
         if audio:
-            cmd += ["-ar", "48000", "-ac", "2"]
+            cmd += audio_input_args(audio, epoch)
+            if opus_port is not None:
+                # WebRTC takes Opus and nothing else. Its own output, so it waits for no picture.
+                cmd += ["-map", "1:a", "-c:a", "libopus", "-b:a", "96k", "-ar", "48000", "-ac", "2",
+                        "-application", "lowdelay", "-frame_duration", "10",
+                        "-payload_type", str(rtsp_push.AUDIO_PT), "-f", "rtp",
+                        f"rtp://127.0.0.1:{opus_port}?pkt_size=1200"]
+            maps += ["-map", "1:a"]
+        codecs = ["-c:v", "copy"]
+        if audio:
+            codecs += ["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]
         playlist = os.path.join(cfg.hls_dir, "live.m3u8")
-        # WebRTC forwards Opus and nothing else, HLS wants AAC, and both have to leave this
-        # one process: encode the tap twice and let each slave pick a pair by index
-        # (0=v, 1=aac, 2=opus). Without libopus the RTSP slave keeps AAC, which plays
-        # everywhere except the browser.
-        split = bool(audio) and bool(cfg.rtsp_url) and libopus_available()
-        if split:
-            cmd += ["-c:a:0", "aac", "-b:a:0", "128k", "-c:a:1", "libopus", "-b:a:1", "96k"]
-            maps = ["-map", "0:v", "-map", "1:a", "-map", "1:a"]
-            hls_select, rtsp_select = "0,1", "0,2"    # video+aac, video+opus
-        elif audio:
-            cmd += ["-c:a", "aac", "-b:a", "128k"]
-            maps = ["-map", "0:v", "-map", "1:a"]
-            hls_select = rtsp_select = None
-        else:
-            maps = ["-map", "0:v"]
-            hls_select = rtsp_select = None
-        if audio and cfg.rtsp_url and not split:
-            log("audio: ffmpeg has no libopus, so the webrtc path will be silent")
-        hls = ["-f", "hls",
-               "-hls_time", str(cfg.hls_time),
-               "-hls_list_size", str(cfg.hls_window),
-               "-hls_delete_threshold", "4",
-               "-start_number", str(start_no),
-               "-hls_flags", "delete_segments+omit_endlist+independent_segments",
-               playlist]
         rec = cfg.record_dir()
-        if not cfg.rtsp_url and not rec:
-            return cmd + maps + hls
-        # one encode, up to three outputs; onfail=ignore keeps HLS alive when the others break
+        if not rec:
+            return cmd + maps + codecs + [
+                "-f", "hls", "-hls_time", str(cfg.hls_time), "-hls_list_size", str(cfg.hls_window),
+                "-hls_delete_threshold", "4", "-start_number", str(start_no),
+                "-hls_flags", HLS_FLAGS, playlist]
         opts = (f"hls_time={cfg.hls_time}:hls_list_size={cfg.hls_window}:hls_delete_threshold=4:"
                 f"start_number={start_no}:"
-                f"hls_flags=delete_segments+omit_endlist+independent_segments:"
+                f"hls_flags={HLS_FLAGS}:"
                 f"hls_segment_filename={cfg.hls_dir}/live%d.ts")
-        slaves = [f"[f=hls:{opts}{_select(hls_select)}]{playlist}"]
-        if cfg.rtsp_url:
-            slaves.append(f"[f=rtsp:onfail=ignore:rtsp_transport=tcp"
-                          f"{_select(rtsp_select)}]{cfg.rtsp_url}")
-        if rec:
-            # mp4 chunks, not one long file: each chunk is playable as soon as it is closed, and a
-            # power cut costs the open chunk instead of the whole session. fragmented mp4 flags do
-            # not survive the segment muxer (the files come out undecodable), so plain mp4 it is.
-            os.makedirs(rec, exist_ok=True)
-            stamp = time.strftime("%Y%m%d-%H%M%S")
-            ropts = (f"segment_time={max(10, int(cfg.record_time))}:segment_format=mp4:"
-                     f"reset_timestamps=1")
-            slaves.append(f"[f=segment:{ropts}:onfail=ignore{_select(hls_select)}]"
-                          f"{rec}/rec-{stamp}-%03d.mp4")
-        return cmd + ["-f", "tee"] + maps + ["|".join(slaves)]
+        # mp4 chunks, not one long file: each chunk is playable as soon as it is closed, and a
+        # power cut costs the open chunk instead of the whole session. fragmented mp4 flags do
+        # not survive the segment muxer (the files come out undecodable), so plain mp4 it is.
+        os.makedirs(rec, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        ropts = f"segment_time={max(10, int(cfg.record_time))}:segment_format=mp4:reset_timestamps=1"
+        return cmd + maps + codecs + [
+            "-f", "tee", f"[f=hls:{opts}]{playlist}|"
+                         f"[f=segment:{ropts}:onfail=ignore]{rec}/rec-{stamp}-%03d.mp4"]
 
     def _progress_path(self) -> str:
         return f"/tmp/streamframe-progress-{self.cfg.port}.log"
@@ -621,7 +636,7 @@ class Encoder:
             if time.time() - began > 10:
                 self.restarts = 0                        # it ran fine; this is a fresh crash
             self.restarts += 1
-            time.sleep(min(0.2 * self.restarts, 3.0))
+            self._shutdown.wait(min(0.2 * self.restarts, 3.0))
 
     def _run_session(self) -> int:
         cfg = self.cfg
@@ -631,71 +646,99 @@ class Encoder:
             return self._run_device(device)
         if not self.ring.open():
             self.last_error = f"ring not available: {cfg.shm}"
-            time.sleep(2)
+            self._shutdown.wait(2)
             return -1
         width, height = self.ring.width, self.ring.height
         frame_bytes = width * height * 4
-        start_no = self._segment_base()
-        self._seq_no = start_no + cfg.hls_window + 2     # never reuse a number, even if files vanish
-        audio = resolve_audio(cfg)
-        cmd = self.build_cmd(width, height, start_no, audio)
-        if cfg.verbose:
-            log("encoder:", " ".join(cmd))
-        fferr = self._ffmpeg_log()
-        try:
-            proc = subprocess.Popen(self._nice(cmd, cfg.nice), stdin=subprocess.PIPE, stderr=fferr)
-        except BaseException:                 # ffmpeg missing: do not leak the log file on every retry
-            self._close_log(fferr)
-            raise
-        with self._lock:
-            self._proc = proc
-        self.sessions += 1
-        self.started_at = time.time()
-        log(f"encoder started (layout={cfg.layout}, {width}x{height}, {cfg.bitrate})")
-        try:
-            return self._feed(proc, frame_bytes)
-        finally:
-            with self._lock:
-                self._proc = None
-            self._close_log(fferr)
+        return self._run_pipeline(width, height, f"{width}x{height}",
+                                  lambda proc: self._feed(proc, frame_bytes))
 
     def _run_device(self, device: str) -> int:
         """ffmpeg reads the video node itself: no ring, no feeder, no raw frames in Python."""
-        cfg = self.cfg
         if not os.path.exists(device):
             self.last_error = f"source device missing: {device}"
-            time.sleep(2)
+            self._shutdown.wait(2)
             return -1
-        start_no = self._segment_base()
-        self._seq_no = start_no + cfg.hls_window + 2
-        audio = resolve_audio(cfg)
-        cmd = self.build_cmd(0, 0, start_no, audio)
-        if cfg.verbose:
-            log("encoder:", " ".join(cmd))
-        fferr = self._ffmpeg_log()
-        proc = subprocess.Popen(self._nice(cmd, cfg.nice), stdin=subprocess.DEVNULL, stderr=fferr)
-        with self._lock:
-            self._proc = proc
-        self.sessions += 1
-        self.started_at = time.time()
-        log(f"encoder started (source={device}, layout={cfg.layout}, {cfg.bitrate})")
+        return self._run_pipeline(0, 0, f"source={device}", self._watch_device)
+
+    def _watch_device(self, proc: subprocess.Popen) -> int:
+        while proc.poll() is None:
+            if self._shutdown.is_set() or not self._want.is_set():
+                proc.terminate()
+                break
+            time.sleep(0.2)
         try:
-            while proc.poll() is None:
-                if self._shutdown.is_set() or not self._want.is_set():
-                    proc.terminate()
-                    break
-                time.sleep(0.2)
-            try:
-                rc = proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                rc = -1
-            log(f"encoder stopped (rc={rc})")
-            return rc if rc is not None else -1
-        finally:
+            rc = proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            rc = -1
+        log(f"encoder stopped (rc={rc})")
+        return rc if rc is not None else -1
+
+    def _run_pipeline(self, width: int, height: int, what: str, drive) -> int:
+        """Start both processes and the publisher, hand the encoder to `drive`, take it all down again."""
+        cfg = self.cfg
+        start_no = self._segment_base()
+        self._seq_no = start_no + cfg.hls_window + 2     # never reuse a number, even if files vanish
+        audio = resolve_audio(cfg) if time.monotonic() >= self._mute_until else None
+        opus = bool(audio) and bool(cfg.rtsp_url) and libopus_available()
+        epoch = time.time()
+        push = mux = None
+        fferr = self._ffmpeg_log()
+        began = time.monotonic()
+        try:
+            if cfg.rtsp_url:
+                push = rtsp_push.Publisher(cfg.rtsp_url, opus, log)
+                push.start()
+            ports = push.ports if push else []
+            mux_cmd = self.mux_cmd(start_no, epoch, audio, ports[1] if opus else None)
+            video_cmd = self.video_cmd(width, height, epoch, ports[0] if ports else None)
+            if cfg.verbose:
+                log("encoder:", " ".join(video_cmd))
+                log("muxer:", " ".join(mux_cmd))
+            mux = subprocess.Popen(self._nice(mux_cmd, cfg.nice), stdin=subprocess.PIPE, stderr=fferr)
+            proc = subprocess.Popen(
+                self._nice(video_cmd, cfg.nice), stderr=fferr, stdout=mux.stdin,
+                stdin=subprocess.DEVNULL if cfg.v4l2_device() else subprocess.PIPE)
+            mux.stdin.close()                 # the encoder owns it now; ours would hide its end
             with self._lock:
-                self._proc = None
+                self._proc, self._mux, self._push = proc, mux, push
+                self._over.clear()
+            self._sound = bool(audio)
+            self.sessions += 1
+            self.started_at = time.time()
+            log(f"encoder started (layout={cfg.layout}, {what}, {cfg.bitrate})")
+            return drive(proc)
+        finally:
+            if mux is not None:
+                if audio and mux.poll() is not None and time.monotonic() - began < 10:
+                    # a sound device that went away must cost the sound, not the picture
+                    log("audio: the sound source failed, continuing without it for a minute")
+                    self._mute_until = time.monotonic() + 60
+                self._finish_mux(mux)
+            if push is not None:
+                push.close()
+            with self._lock:
+                self._proc = self._mux = self._push = None
+                self._over.set()
             self._close_log(fferr)
+
+    @staticmethod
+    def _finish_mux(mux: subprocess.Popen) -> None:
+        """Let the last segment and the last mp4 chunk close properly.
+
+        The sound input never ends by itself, so the end of the picture is not enough to stop it; SIGTERM
+        is ffmpeg's own clean stop and writes the trailers.
+        """
+        try:
+            mux.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            mux.terminate()
+            try:
+                mux.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                mux.kill()
+                mux.wait()
 
     @staticmethod
     def _nice(cmd: list[str], level: int) -> list[str]:
@@ -720,14 +763,20 @@ class Encoder:
             return subprocess.DEVNULL
 
     def _feed(self, proc: subprocess.Popen, frame_bytes: int) -> int:
+        """Hand every new frame to ffmpeg the moment it lands in the ring.
+
+        Writing on a fixed 60 Hz tick made a frame wait up to a whole tick for its turn and sent
+        duplicates whenever the compositor ran slower. Frames carry their own time now, so the only
+        reason to repeat one is to keep the playlist and the players alive while nothing is presented.
+        """
         cfg = self.cfg
         interval = 1.0 / cfg.fps
-        t_next = time.time()
-        last_seq = 0
-        sent = 0
-        t_report = time.time()
-        t_stat = time.time()
+        due = 0.0                                     # earliest moment the next frame may go, for the fps cap
+        last_seq, sent = 0, 0
+        last_write = t_report = t_stat = time.monotonic()
         stdin = proc.stdin
+        if stdin is None:
+            return -1
         frame = bytes(frame_bytes)
         rc = -1
         try:
@@ -737,19 +786,31 @@ class Encoder:
                     return rc if rc is not None else -1
                 if not self._want.is_set():
                     break                             # idle stop requested
-                if time.time() - t_stat > 2:
-                    t_stat = time.time()
+                mux = self._mux
+                if mux is not None and mux.poll() is not None:
+                    self.last_error = f"muxer exited (rc={mux.returncode})"
+                    break                             # HLS and sound are gone; start the pair again
+                now = time.monotonic()
+                if now - t_stat > 2:
+                    t_stat = now
                     if self.ring.stale():             # compositor restarted -> new ring inode
                         log("ring recreated by the compositor, reopening")
                         if self.ring.open():
-                            frame_bytes = self.ring.width * self.ring.height * 4
-                            frame = bytes(frame_bytes)
+                            if self.ring.width * self.ring.height * 4 != frame_bytes:
+                                # ffmpeg was told the old size and would read the new frames as noise
+                                log("capture size changed, restarting the encoder")
+                                return 0
                             last_seq = 0
-                last_seq, newer = self.ring.latest(last_seq, frame_bytes)
+                newer = None
+                if now >= due:
+                    last_seq, newer = self.ring.latest(last_seq, frame_bytes)
                 if newer is not None:
                     frame = newer
-                if stdin is None:
-                    return -1
+                    # a running deadline, like the layer's: 80 Hz in, 60 out averages 60, not 40
+                    due = max(due + interval, now - interval)
+                elif now - last_write < STILL_INTERVAL:
+                    time.sleep(POLL_INTERVAL)
+                    continue
                 try:
                     stdin.write(frame)
                 except (BrokenPipeError, ValueError):
@@ -758,20 +819,17 @@ class Encoder:
                 except OSError as exc:
                     self.last_error = f"write: {exc}"
                     return -1
+                last_write = time.monotonic()
+                if self._push is not None:
+                    self._push.frame_sent(now)
                 sent += 1
                 self.frames += 1
-                now = time.time()
-                t_next += interval
-                if t_next > now:
-                    time.sleep(t_next - now)
-                else:
-                    t_next = now
-                if now - t_report >= 10 and cfg.verbose:
-                    log(f"pushed {sent / (now - t_report):.1f} fps")
-                    sent, t_report = 0, now
+                if last_write - t_report >= 10 and cfg.verbose:
+                    log(f"pushed {sent / (last_write - t_report):.1f} fps")
+                    sent, t_report = 0, last_write
         finally:
             try:
-                if stdin is not None and not stdin.closed:
+                if not stdin.closed:
                     stdin.close()
             except OSError:
                 pass
@@ -817,6 +875,10 @@ class Encoder:
             "layout": self.cfg.layout,
             "bitrate": self.cfg.bitrate,
             "readers": self.readers(),
+            "encode_ms": self._push.delay_ms() if self._push else None,
+            "publishing": bool(self._push and self._push.connected),
+            "sound": self._sound,
+            "hls_time": self.cfg.hls_time,
         }
 
 
@@ -937,13 +999,17 @@ class Runtime:
         whose frame count rises twice is done being suspicious and returns at once; the deadline is only
         the sad path, for a pipeline that stays alive without producing anything.
         """
-        self.enc.stop(wait=4.0)
+        self.enc.stop(wait=6.0)
+        before = self.enc.sessions
         self.enc.ensure()
-        deadline = time.time() + 8.0
+        started = time.time()
+        deadline = started + 8.0
         rising, last = 0, self.enc.frames
         while time.time() < deadline:
             time.sleep(0.2)
             if not self.enc.alive():
+                if self.enc.sessions == before and time.time() - started < 3:
+                    continue                          # not up yet is not the same as gone again
                 return False, self.enc.last_error or "the encoder stopped right after the change"
             if self.enc.frames > last:
                 rising, last = rising + 1, self.enc.frames
@@ -977,7 +1043,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if path.endswith(".m3u8") or path.endswith(".ts") or path in ("/", "/index.html"):
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
             self.send_header("Pragma", "no-cache")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        # deliberately no Access-Control-Allow-Origin: with "*" any web page open in a browser on this
+        # network could read the hotspot password and the gaze feed
         super().end_headers()
 
     def guess_type(self, path):
@@ -1169,15 +1236,75 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             raise ValueError("expected a JSON object")
         return data
 
+    def _same_origin(self) -> bool:
+        """False for a request another web site makes through the viewer's browser."""
+        origin = self.headers.get("Origin")
+        return not origin or urlparse(origin).netloc == self.headers.get("Host", "")
+
+    def _whep(self, method: str, suffix: str = "") -> None:
+        """Hand the WebRTC handshake to MediaMTX.
+
+        Going through this port means the token covers it, the page needs no second port or CORS, and
+        MediaMTX's own HTTP listener can stay on loopback. Only the handshake passes here; the media
+        flows straight between the browser and MediaMTX.
+        """
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if not 0 <= length <= 65536:
+            self.close_connection = True          # the body stays unread
+            self._json({"error": "bad offer size"}, 400)
+            return
+        offer = self.rfile.read(length) if length else None
+        req = urllib.request.Request(self.cfg.whep_url() + suffix, data=offer, method=method)
+        req.add_header("Content-Type", self.headers.get("Content-Type", "application/sdp"))
+        try:
+            with urllib.request.urlopen(req, timeout=15) as up:
+                code, body, kind = up.status, up.read(), up.headers.get("Content-Type", "application/sdp")
+                session = (up.headers.get("Location") or "").rstrip("/").rsplit("/", 1)[-1]
+        except urllib.error.HTTPError as exc:
+            self._json({"error": f"webrtc server answered {exc.code}"}, exc.code)
+            return
+        except OSError as exc:
+            self._json({"error": f"webrtc server unreachable: {exc}"}, 502)
+            return
+        self.send_response(code)
+        self.send_header("Content-Type", kind)
+        if session:
+            self.send_header("Location", f"/whep/{session}")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self._send(body)
+
+    def do_DELETE(self):
+        url = urlparse(self.path)
+        session = re.fullmatch(r"/whep/([0-9A-Za-z-]+)", url.path)
+        if not self._authorized(parse_qs(url.query)):
+            self._json({"error": "unauthorized"}, 401)
+        elif not session or not self._same_origin():
+            self._json({"error": "not found"}, 404)
+        else:
+            self._whep("DELETE", "/" + session.group(1))
+
     def do_POST(self):
         global LAST_REQUEST
         url = urlparse(self.path)
         query = parse_qs(url.query)
-        if url.path not in ("/api/settings", "/api/clip"):
+        if url.path not in ("/api/settings", "/api/clip", "/whep"):
             self._json({"error": "not found"}, 404)
             return
         if not self._authorized(query):
             self._json({"error": "unauthorized"}, 401)
+            return
+        if not self._same_origin():
+            self.close_connection = True
+            self._json({"error": "this request came from another site"}, 403)
+            return
+        if url.path == "/whep":
+            LAST_REQUEST = time.time()
+            self.enc.ensure()
+            self._whep("POST")
             return
         try:
             payload = self._body()
@@ -1253,6 +1380,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
         if path == "/api/settings":
             self._json(self.runtime.describe(), head=head)
+            return
+        if path == "/api/route":
+            self._json(network.describe(self.client_address[0]), head=head)
             return
         if path == "/api/hotspot":
             self._json(hotspot.summary(self.cfg.port), head=head)
@@ -1432,8 +1562,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 html = fh.read()
         except OSError:
             pass
-        html = (html.replace("__WEBRTC__", self.cfg.webrtc_url)
-                    .replace("__TOKEN__", json.dumps(token)[1:-1])   # safe inside a JS string
+        html = (html.replace("__TOKEN__", json.dumps(token)[1:-1])   # safe inside a JS string
                     .replace("__LAYOUT__", self.cfg.layout))
         body = html.encode()
         self.send_response(200)
@@ -1498,7 +1627,12 @@ def resolve_audio(cfg: Config) -> str | None:
     return want
 
 
-def audio_input_args(audio: str) -> list[str]:
+def wall_clock_filter(epoch: float) -> str:
+    """Stamp each frame with the time it arrived, counted from `epoch`."""
+    return f"settb=1/90000,setpts=(RTCTIME-{int(epoch * 1e6)})/(TB*1000000)"
+
+
+def audio_input_args(audio: str, epoch: float | None = None) -> list[str]:
     """ffmpeg input for the audio tap.
 
     Normally a PipeWire/Pulse monitor of the sink the headset plays into. "lavfi:<graph>" and a
@@ -1509,12 +1643,12 @@ def audio_input_args(audio: str) -> list[str]:
         return ["-f", "lavfi", "-i", audio[len("lavfi:"):]]
     if os.path.isfile(audio):
         return ["-i", audio]
-    return ["-f", "pulse", "-i", audio]
-
-
-def _select(spec: str | None) -> str:
-    """A tee slave option that restricts the slave to the streams it can mux."""
-    return f":select={spec}" if spec else ""
+    # 10 ms of 48 kHz stereo per read: left alone, the server hands over sound in much larger pieces and
+    # the browser has to buffer for the longest gap between two of them
+    args = ["-fragment_size", "1920", "-i", audio]
+    if epoch is not None:                      # pulse stamps with the wall clock; count from our epoch too
+        args = ["-itsoffset", f"-{epoch:.6f}"] + args
+    return ["-thread_queue_size", "64", "-f", "pulse"] + args
 
 
 _OPUS: bool | None = None
@@ -1535,19 +1669,6 @@ def libopus_available() -> bool:
     return _OPUS
 
 
-def mediamtx_ready(cfg: Config) -> bool | None:
-    """True/False when MediaMTX answers, None when it is not there at all."""
-    try:
-        with urllib.request.urlopen(f"{cfg.mediamtx_api}/v3/paths/list", timeout=1.5) as r:
-            data = json.loads(r.read().decode())
-    except Exception:
-        return None
-    for item in data.get("items") or []:
-        if item.get("name") == RTSP_PATH:
-            return bool(item.get("ready"))
-    return False
-
-
 def clear_hls(cfg: Config) -> None:
     try:
         names = os.listdir(cfg.hls_dir)
@@ -1562,8 +1683,8 @@ def clear_hls(cfg: Config) -> None:
 
 
 def watchdog(cfg: Config, enc: Encoder, ring: FrameRing) -> None:
-    """Idle stop + recovery of the RTSP branch. Never raises out of the loop."""
-    lost_rtsp, rtsp_pause_until, ticks = 0, 0.0, 0
+    """Idle stop, bitrate adaptation, recording limit. Never raises out of the loop."""
+    ticks = 0
     slow, downgrades = 0, 0
     while True:
         time.sleep(5)
@@ -1598,25 +1719,6 @@ def watchdog(cfg: Config, enc: Encoder, ring: FrameRing) -> None:
                 enc.stop(wait=4.0)          # returns once the child is reaped
                 clear_hls(cfg)              # a stale playlist pointing at deleted segments is worse
                 continue
-            # tee with onfail=ignore drops the RTSP branch for good when MediaMTX restarts:
-            # notice it and re-run the encoder instead of pretending the second path still works
-            if cfg.rtsp_url and enc.alive() and enc.uptime() > 15 and time.time() >= rtsp_pause_until:
-                ready = mediamtx_ready(cfg)
-                if ready is False:
-                    lost_rtsp += 1
-                    if lost_rtsp <= 3:
-                        log(f"mediamtx has no publisher on /{RTSP_PATH} (attempt {lost_rtsp}), "
-                            f"restarting encoder")
-                        enc.restart()
-                    else:
-                        # do not give up for the life of the process: MediaMTX may take a while to
-                        # come back, and a permanent switch to HLS-only is a silent loss of the fast path
-                        rtsp_pause_until = time.time() + 300
-                        lost_rtsp = 0
-                        log("rtsp branch keeps failing; pausing retries for 5 min (HLS continues)")
-                    continue
-                if ready:
-                    lost_rtsp = 0
         except Exception as exc:                      # keep the watchdog alive no matter what
             log(f"watchdog: {type(exc).__name__}: {exc}")
 
@@ -1658,8 +1760,8 @@ def build_config(argv=None) -> Config:
                     help="prune the oldest chunks past this total, e.g. 20G")
     ap.add_argument("--shm", default=_env("CAP_SHM", "/dev/shm/streamframe_frames"))
     ap.add_argument("--hls-dir", default=_env("HLS", "/tmp/streamframe-hls"))
-    ap.add_argument("--hls-time", type=int, default=2)
-    ap.add_argument("--hls-window", type=int, default=8)
+    ap.add_argument("--hls-time", type=int, default=1)
+    ap.add_argument("--hls-window", type=int, default=16)
     ap.add_argument("--clip-window", type=float, default=float(_env("CLIP_WINDOW", 90) or 90),
                     help="seconds of recent stream kept aside for /api/clip; 0 turns it off")
     ap.add_argument("--idle", type=float, default=float(_env("IDLE", 120)))

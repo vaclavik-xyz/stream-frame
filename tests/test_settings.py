@@ -113,12 +113,13 @@ class SteadyEncoder:
     def __init__(self):
         self.stops = 0
         self.frames = 0
+        self.sessions = 0
 
     def stop(self, wait: float = 0.0):
         self.stops += 1
 
     def ensure(self):
-        pass
+        self.sessions += 1
 
     def alive(self):
         return True
@@ -132,6 +133,7 @@ class ProducingEncoder(SteadyEncoder):
         self.starts = 0
 
     def ensure(self):
+        super().ensure()
         self.starts += 1
 
     def alive(self):
