@@ -72,3 +72,12 @@ jobs:
           ms=$(( (t1 - t0) / 1000000 ))
           echo "stopped in ${ms} ms"
           test "$ms" -lt 8000
+
+  package:
+    # what people download, installed on a machine without a compiler in its PATH
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libvulkan-dev python3-pytest
+      - run: ./scripts/package.sh
+      - run: PACKAGE="$(ls dist/*.tar.gz)" python3 -m pytest -v tests/test_install.py

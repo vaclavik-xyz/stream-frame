@@ -28,9 +28,20 @@ say() { echo "==> $*"; }
 esc() { printf '%s' "$1" | sed 's/[&|\\]/\\&/g'; }
 PYTHON_BIN="$(command -v python3 || true)"
 
+# A downloaded package brings its binaries; a checkout builds them.
+NEED="python3 ffmpeg cc make curl"
+if [[ -f "$REPO/PREBUILT" ]]; then
+  NEED="python3 ffmpeg curl"
+  BUILT_FOR="$(sed -n 's/^arch=//p' "$REPO/PREBUILT")"
+  if [[ "$BUILT_FOR" != "$(uname -m)" ]]; then
+    echo "this package is for $BUILT_FOR, and this machine is $(uname -m): download the other one" >&2
+    exit 1
+  fi
+fi
+
 say "checking prerequisites"
 missing=0
-for bin in python3 ffmpeg cc curl; do
+for bin in $NEED; do
   if ! command -v "$bin" >/dev/null 2>&1; then
     echo "  missing: $bin" >&2; missing=1
   fi
@@ -44,11 +55,14 @@ for old in vrcap vrcap2 vrcap3; do
   fi
 done
 
-say "building the Vulkan layer"
-run make -C "$REPO" layer
-
-say "building the hardware encoder helper"
-run make -C "$REPO" sfenc || echo "  ! not built — the CPU will encode instead, at about ten times the cost" >&2
+if [[ -f "$REPO/PREBUILT" ]]; then
+  say "using the binaries of this package ($(sed -n 's/^version=//p' "$REPO/PREBUILT"))"
+else
+  say "building the Vulkan layer"
+  run make -C "$REPO" layer
+  say "building the hardware encoder helper"
+  run make -C "$REPO" sfenc || echo "  ! not built — the CPU will encode instead, at about ten times the cost" >&2
+fi
 
 say "installing to $PREFIX"
 run install -d "$PREFIX/bin" "$PREFIX/layer" "$PREFIX/config" "$PREFIX/server/web"

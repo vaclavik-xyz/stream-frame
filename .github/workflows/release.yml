@@ -1,0 +1,47 @@
+name: release
+
+# A version tag builds the archives and puts them into a DRAFT release. Somebody looks at it and publishes it.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      matrix:
+        os: [ubuntu-22.04-arm, ubuntu-22.04]     # an old C library, so newer systems can run the result
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libvulkan-dev python3-pytest
+      - name: the tag has to be the version
+        run: grep -qx "VERSION = \"${GITHUB_REF_NAME#v}\".*" server/streamframe.py
+      - run: ./scripts/package.sh
+      - run: PACKAGE="$(ls dist/*.tar.gz)" python3 -m pytest -q tests/test_install.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.os }}
+          path: dist/
+
+  draft:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: draft release with the changelog of this version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          awk -v v="$V" '$0 ~ "^## \\[" v "\\]" {on=1; next} /^## \[/ {on=0} on' CHANGELOG.md > notes.md
+          test -s notes.md
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Stream Frame $V" --notes-file notes.md dist/*

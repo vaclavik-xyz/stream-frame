@@ -115,7 +115,8 @@ SteamVR already mirrors (which is what you want on a TV anyway). Test it first w
 ## Quick start
 
 ```bash
-git clone https://github.com/vaclavik-xyz/stream-frame && cd stream-frame
+# on the headset: download stream-frame-<version>-linux-arm64.tar.gz from the releases page, then
+tar xzf stream-frame-*-linux-arm64.tar.gz && cd stream-frame-*/
 ./scripts/install.sh          # --dry-run first if you like
 systemctl --user restart steamvr.service     # layer is picked up at compositor start
 systemctl --user start streamframe.service mediamtx.service
@@ -144,7 +145,7 @@ locally: poking the panel in dev cannot restart the stream someone is watching.
 | `/` | player page: WebRTC on every device, HLS as fallback or with `#hls`, stats with `t`, fullscreen with `f` |
 | `/live.m3u8`, `/liveN.ts` | HLS playlist and segments (segments honour single `Range` requests) |
 | `/status` | JSON: capture fps, encoder state, restarts, bitrate, layout, viewers, gaze rate and age |
-| `/healthz` | `{"ok":true,"version":"0.1.0"}` while the daemon lives |
+| `/healthz` | `{"ok":true,"version":"0.2.0"}` while the daemon lives |
 | `/wake` | starts the encoder; unauthenticated so MediaMTX `runOnDemand` can use it |
 | `/gaze` | JSON: latest gaze sample (degrees, lid values, placement in the frame) and reader health |
 | `/gaze.sse` | the same as server-sent events, one event per new estimate — `curl -N …/gaze.sse` |

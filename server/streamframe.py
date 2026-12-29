@@ -57,7 +57,7 @@ from gaze import EyeSource, GazeRecorder
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-VERSION = "0.1.0"   # keep in step with the top of CHANGELOG.md
+VERSION = "0.2.0"   # keep in step with the top of CHANGELOG.md
 
 # ring buffer written by the Vulkan layer (see docs/architecture.md)
 HDR = 64
@@ -1278,7 +1278,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     # -- helpers ------------------------------------------------------------
     def end_headers(self):
-        path = urlparse(self.path).path
+        # a request line that is not HTTP is answered before there is a path
+        path = urlparse(getattr(self, "path", "")).path
         if path.endswith(".m3u8") or path.endswith(".ts") or path in ("/", "/index.html"):
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
             self.send_header("Pragma", "no-cache")
