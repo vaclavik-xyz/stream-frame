@@ -32,6 +32,7 @@ jobs:
       - name: build layer
         run: make layer layer-test
       - name: capture from a process that presents to nothing
+        shell: bash                              # with pipefail, or tee would hide a failing test
         run: |
           python3 -m pytest -v tests/test_layer.py | tee layer.txt
           # skipped means the driver did not come up, and then this job has tested nothing

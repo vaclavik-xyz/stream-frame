@@ -8,7 +8,7 @@ to the headset exactly as before, and a Vulkan layer copies what it was going to
  │  VR app      │──────────────▶│ vrcompositor (SteamVR)        │
  └──────────────┘               │  └─ libvrcap.so  (Vulkan layer)│
                                 └───────────────┬───────────────┘
-                        GPU blit → host-visible │  BGRA, 1440×1440 (per eye)
+                        GPU blit → host-visible │  BGRA, only the part shown
                                                 ▼
                                   /dev/shm/streamframe_frames  (3-slot ring)
                                                 │  newest frame, no queue, no backpressure
@@ -73,7 +73,7 @@ type takes 0.15 ms), and it did so on the compositor's own thread, viewers or no
 
 ## Source modes
 
-* `--source ring` (default) — the Vulkan layer's shared-memory ring: 1440×1440 per eye, BGRA, the only
+* `--source ring` (default) — the Vulkan layer's shared-memory ring: up to 2160×2160 per eye, BGRA, the only
   mode that gives full resolution, and the only one that needs the layer installed and the compositor
   restarted once.
 * `--source v4l2:/dev/video99` — SteamVR's `steamvr-v4l2cam` service copies the composited headset view

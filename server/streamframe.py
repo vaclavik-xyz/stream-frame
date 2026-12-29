@@ -204,7 +204,7 @@ class Config:
     record_limit: str = "20G"          # oldest files are pruned past this
     shm: str = RING_PATH
     want: str = "auto"                 # requests for the layer: a path, "" = none, auto = beside the usual ring
-    capture_width: int = 1920          # both eyes together, for x264, whose filters need the whole picture
+    capture_width: int = 1440          # both eyes together, for x264, whose filters need the whole picture
     hls_dir: str = "/tmp/streamframe-hls"
     hls_time: int = 1
     hls_window: int = 16
@@ -314,6 +314,7 @@ class FrameRing:
         self.inode = 0
         self.generation = 0
         self.takes_requests = False
+        self.region = (0.0, 0.0, 1.0, 1.0)     # part of the whole picture the frames show
 
     def open(self) -> bool:
         try:
@@ -344,6 +345,11 @@ class FrameRing:
         if self._fd >= 0:
             os.close(self._fd)
             self._fd = -1
+
+    def covers(self, region: tuple[float, float, float, float]) -> bool:
+        (a, b, c, d), (u0, v0, u1, v1) = self.region, region
+        slack = 0.002                            # the layer rounds to whole pixels
+        return a <= u0 + slack and b <= v0 + slack and c >= u1 - slack and d >= v1 - slack
 
     def close(self) -> None:
         with self._lock:
@@ -377,6 +383,7 @@ class FrameRing:
         # a layer that takes requests says which one this ring answers; an older one leaves zeros here
         version, self.generation = struct.unpack_from("<II", self._mm, 16)
         self.takes_requests = version >= 2
+        self.region = struct.unpack_from("<4f", self._mm, 24) if version >= 2 else (0.0, 0.0, 1.0, 1.0)
         return True
 
     def newest(self) -> int:
@@ -731,7 +738,15 @@ class Encoder:
     # -- supervisor ---------------------------------------------------------
     def _supervise(self) -> None:
         while not self._shutdown.is_set():
-            self._want.wait()
+            # A settings change stops and starts again at once: keep viewers, request and what is known about
+            # the sound source for it. After a real stop nothing may go on working for nobody. This has to
+            # stand here, before the wait, because a stop can also arrive between two attempts.
+            if not self._want.wait(self.LINGER) and not self._shutdown.is_set():
+                self._close_push()
+                if self.request is not None:
+                    self.request.rest()                  # the compositor gets its time back
+                self._sound_back, self._mute_until = False, 0.0      # the next viewer gets a fresh try
+                self._want.wait()
             if self._shutdown.is_set() or not self._want.is_set():
                 continue
             began = time.time()
@@ -744,14 +759,6 @@ class Encoder:
             self.last_exit = rc
             self._seq_no = None                          # re-seed from disk next session
             if self._shutdown.is_set() or not self._want.is_set():
-                # a settings change stops and starts again at once; keep the viewers connected for it,
-                # and a sound source that had failed stays out of it
-                if self._shutdown.is_set() or not self._want.wait(self.LINGER):
-                    self._close_push()
-                    if self.request is not None:
-                        self.request.rest()              # the compositor gets its time back
-                    # nobody is left: whoever comes next gets sound at once if it works again
-                    self._sound_back, self._mute_until = False, 0.0
                 continue                                 # intentional stop
             if time.time() - began > 10:
                 self.restarts = 0                        # it ran fine; this is a fresh crash
@@ -769,11 +776,17 @@ class Encoder:
             shot = views.view(cfg.layout, cfg.height) if hw else None
             number = self.request.ask(cfg.fps, shot.capture_width if shot else cfg.capture_width,
                                       shot.region if shot else (0.0, 0.0, 1.0, 1.0))
+        needed = shot.region if number is not None and shot else (0.0, 0.0, 1.0, 1.0)
         end = time.monotonic() + 2.0
         while not self._shutdown.is_set():
-            if self.ring.open() and (number is None or not self.ring.takes_requests or self.ring.generation == number):
+            there = self.ring.open()
+            if there and (number is None or not self.ring.takes_requests or self.ring.generation == number):
                 return True
             if time.monotonic() > end:
+                # nothing is being presented, so no new ring comes. The last picture will do until then, if it
+                # shows enough; whoever reads it notices the new one.
+                if there and self.ring.covers(needed):
+                    return True
                 break
             self._shutdown.wait(0.02)
         self.last_error = f"no frames from the compositor ({cfg.shm})"
@@ -998,6 +1011,7 @@ class Encoder:
         if stdin is None:
             return -1
         frame = bytes(frame_bytes)
+        shape = (self.ring.width, self.ring.height, self.ring.region)
         rc = -1
         try:
             while not self._shutdown.is_set():
@@ -1018,7 +1032,7 @@ class Encoder:
                     if self.ring.stale():             # compositor restarted -> new ring inode
                         log("ring recreated by the compositor, reopening")
                         if self.ring.open():
-                            if self.ring.width * self.ring.height * 4 != frame_bytes:
+                            if (self.ring.width, self.ring.height, self.ring.region) != shape:
                                 # ffmpeg was told the old size and would read the new frames as noise
                                 log("capture size changed, restarting the encoder")
                                 return 0
@@ -2056,6 +2070,8 @@ def build_config(argv=None) -> Config:
     ap.add_argument("--shm", default=_env("CAP_SHM", RING_PATH))
     ap.add_argument("--want", default=_env("CAP_WANT", "auto"),
                     help="where the layer is told what to capture; '' lets it follow its own environment")
+    ap.add_argument("--capture-width", type=int, default=int(_env("CAPTURE_WIDTH", 1440)),
+                    help="pixels across both eyes for x264; less is cheaper, more is sharper")
     ap.add_argument("--hls-dir", default=_env("HLS", "/tmp/streamframe-hls"))
     ap.add_argument("--hls-time", type=int, default=1)
     ap.add_argument("--hls-window", type=int, default=16)
@@ -2136,6 +2152,8 @@ def main(argv=None) -> int:
     runtime = Runtime(cfg, enc, ring)
     Handler.runtime = runtime
     runtime.start_gaze()
+    if enc.request is not None:
+        enc.request.rest()                     # tell the layer there is somebody to ask, and nobody watching
     srv = Server((cfg.bind, cfg.port), Handler)
 
     threading.Thread(target=watchdog, args=(cfg, enc, ring), daemon=True).start()

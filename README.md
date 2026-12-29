@@ -108,7 +108,7 @@ restart and nothing to uninstall**:
 python3 server/streamframe.py --source v4l2:/dev/video99      # layout defaults to passthrough
 ```
 
-Cost of that convenience: 960×1080 per eye instead of 1440×1440, and you get exactly the composed image
+Cost of that convenience: 960×1080 per eye instead of up to 2160×2160, and you get exactly the composed image
 SteamVR already mirrors (which is what you want on a TV anyway). Test it first with
 `ffmpeg -f v4l2 -i /dev/video99 -frames:v 1 /tmp/vr.jpg`.
 

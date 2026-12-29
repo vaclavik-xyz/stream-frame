@@ -84,6 +84,12 @@ def test_unknown_layout_is_an_error():
 # --------------------------------------------------------------- encoder
 
 
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
 def encoder(cfg):
     return vs.Encoder(cfg, vs.FrameRing("/nonexistent"))
 
@@ -1151,6 +1157,62 @@ def test_the_encoder_waits_for_the_ring_that_answers_its_request(tmp_path):
     began = time.monotonic()
     assert enc._open_ring(True) and enc.ring.generation == 42 and time.monotonic() - began > 0.25
     enc.request.close()
+
+
+def test_a_sleeping_compositor_leaves_the_last_picture(tmp_path):
+    """Headset off the head: no present, no new ring. Viewers used to see the last frame, and still do."""
+    path = tmp_path / "ring"
+    v2_ring(path, 7)
+    enc = vs.Encoder(vs.Config(shm=str(path), want=str(tmp_path / "want")), vs.FrameRing(str(path)))
+    with open(path, "r+b") as fh:
+        fh.seek(24)
+        fh.write(struct.pack("<4f", 0.05, 0.2, 0.45, 0.8))
+    assert enc._open_ring(True)                               # shows more than the flat view needs
+    assert not enc._open_ring(False)                          # but not the whole picture x264 wants
+    enc.request.close()
+
+
+def test_a_stop_between_two_attempts_lets_the_layer_rest(tmp_path, monkeypatch):
+    want = tmp_path / "want"
+    enc = vs.Encoder(vs.Config(shm=str(tmp_path / "none"), want=str(want)), vs.FrameRing(str(tmp_path / "none")))
+    monkeypatch.setattr(enc, "LINGER", 0.2)
+    active = lambda: want.exists() and struct.unpack_from(vs.capture_request.FORMAT, want.read_bytes())[3]  # noqa: E731
+    enc.ensure()
+    for _ in range(80):
+        time.sleep(0.05)
+        if enc.restarts:                                      # the first attempt has failed, the pause is on
+            break
+    assert enc.restarts and active() == 1
+    enc.stop()
+    for _ in range(80):
+        time.sleep(0.05)
+        if active() == 0:
+            break
+    assert active() == 0
+    enc.shutdown()
+
+
+def test_the_daemon_tells_the_layer_to_rest_when_it_starts(tmp_path):
+    port, want = free_port(), tmp_path / "want"
+    proc = subprocess.Popen([sys.executable, str(ROOT / "server" / "streamframe.py"), "--port", str(port),
+                             "--bind", "127.0.0.1", "--shm", str(tmp_path / "none"), "--want", str(want),
+                             "--hls-dir", str(tmp_path / "hls"), "--no-settings", "--rtsp-url", "", "--gaze", "off"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(100):
+            time.sleep(0.05)
+            if want.exists():
+                break
+        magic, active = struct.unpack_from("<I", want.read_bytes())[0], struct.unpack_from("<I", want.read_bytes(), 16)[0]
+        assert magic == vs.capture_request.MAGIC and active == 0
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+def test_x264_width_is_a_setting():
+    assert vs.build_config([]).capture_width == 1440
+    assert vs.build_config(["--capture-width", "1024"]).capture_width == 1024
 
 
 def test_an_older_layer_is_taken_as_it_is(tmp_path):

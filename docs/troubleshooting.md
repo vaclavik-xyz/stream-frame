@@ -248,7 +248,7 @@ Either restart SteamVR with the current layer installed, or point the daemon at 
 ## Encoder pegs the CPU
 
 The fish-eye unwarp (`v360`) is the expensive part: ~1.3 of 4 cores at 1280×720@60 on the Frame. Drop to
-`--layout mono-round` (no unwarp), or lower `--bitrate`, or capture at `STREAMFRAME_CAP_W=1024`. The stereo
+`--layout mono-round` (no unwarp), or lower `--bitrate`, or pass `--capture-width 1024`. The stereo
 layout is the cheapest and the ugliest on a TV.
 
 ## Startup hangs ~35 s on a Mac (dev only)
