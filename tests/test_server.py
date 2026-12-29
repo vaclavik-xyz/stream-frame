@@ -1106,6 +1106,79 @@ def test_sound_works_asks_the_real_ffmpeg():
     assert vs.sound_works(vs.Config(audio="off")) is False
 
 
+# --------------------------------------------------------------- what the layer is asked for
+
+
+def test_the_flat_view_asks_for_a_quarter_of_one_eye():
+    shot = vs.views.view("mono-flat", 1080)
+    u0, v0, u1, v1 = shot.region
+    assert (shot.width, shot.height) == (1920, 1080)
+    assert 0 < u0 and u1 < 0.5 and (u1 - u0) * 2 * (v1 - v0) < 0.27
+    right = vs.views.view("mono-flat-right", 1080).region
+    assert (right[0], right[2]) == (u0 + 0.5, u1 + 0.5)
+
+
+def test_the_region_holds_every_pixel_of_the_flat_view():
+    import math
+    u0, v0, u1, v1 = vs.views.view("mono-flat", 720).region
+    for px in range(0, 1281, 64):
+        for py in range(0, 721, 36):
+            x, y = (2 * px / 1280 - 1) * math.tan(math.radians(55)), (2 * py / 720 - 1) * math.tan(math.radians(37.5))
+            r = math.hypot(x, y)
+            k = math.atan(r) / (math.pi / 2) / r if r else 0
+            assert u0 < (x * k + 1) / 4 < u1 and v0 < (y * k + 1) / 2 < v1
+
+
+def v2_ring(path, generation, w=8, h=4):
+    slot = write_ring(path, w, h)
+    with open(path, "r+b") as fh:
+        fh.seek(16)
+        fh.write(struct.pack("<II4fII", 2, generation, 0.1, 0.2, 0.4, 0.8, 4320, 2160))
+    return slot
+
+
+def test_the_encoder_waits_for_the_ring_that_answers_its_request(tmp_path):
+    path = tmp_path / "ring"
+    v2_ring(path, 1)                                          # what the last viewer watched
+    enc = vs.Encoder(vs.Config(shm=str(path), want=str(tmp_path / "want")), vs.FrameRing(str(path)))
+    enc.request.generation = 41
+
+    def layer():
+        time.sleep(0.3)
+        path.unlink()
+        v2_ring(path, enc.request.generation)
+    threading.Thread(target=layer, daemon=True).start()
+    began = time.monotonic()
+    assert enc._open_ring(True) and enc.ring.generation == 42 and time.monotonic() - began > 0.25
+    enc.request.close()
+
+
+def test_an_older_layer_is_taken_as_it_is(tmp_path):
+    path = tmp_path / "ring"
+    write_ring(path)
+    enc = vs.Encoder(vs.Config(shm=str(path), want=str(tmp_path / "want")), vs.FrameRing(str(path)))
+    began = time.monotonic()
+    assert enc._open_ring(True) and time.monotonic() - began < 0.2
+    enc.request.close()
+
+
+def test_x264_asks_for_the_whole_picture_and_nobody_for_nothing(tmp_path):
+    want = tmp_path / "want"
+    write_ring(tmp_path / "ring")
+    enc = vs.Encoder(vs.Config(shm=str(tmp_path / "ring"), want=str(want)), vs.FrameRing(str(tmp_path / "ring")))
+    read = lambda: struct.unpack_from(vs.capture_request.FORMAT, want.read_bytes())  # noqa: E731
+    enc._open_ring(False)
+    assert read()[3] == 1 and read()[7:11] == (0.0, 0.0, 1.0, 1.0)
+    enc.request.rest()
+    assert read()[3] == 0
+    enc.request.close()
+
+
+def test_a_ring_elsewhere_leaves_the_real_layer_alone(tmp_path):
+    assert vs.Encoder(vs.Config(shm=str(tmp_path / "x")), vs.FrameRing("/x")).request is None
+    assert vs.Encoder(vs.Config(), vs.FrameRing("/x")).request.path == vs.WANT_PATH
+
+
 # --------------------------------------------------------------- quality follows the connection
 
 
@@ -1145,7 +1218,11 @@ def test_x264_returns_all_the_way(monkeypatch):
     monkeypatch.setattr(enc, "restart", lambda: restarted.append(1))
     enc._encoder_name, enc.live_bitrate, enc._restarted_at = "x264", int(vs.mem_suffix("10M") * 0.85), -100.0
     enc.follow_quality()
-    assert restarted
+    assert restarted == [1]
+    enc.quality.too_slow()                                 # the same holds below a processor's limit
+    enc.live_bitrate, enc._restarted_at = int(enc.target_bitrate() * 0.85), -100.0
+    enc.follow_quality()
+    assert restarted == [1, 1]
 
 
 def test_adapt_off_means_off():

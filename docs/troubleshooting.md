@@ -218,7 +218,10 @@ Confirm the file is being written at all:
 
 ```bash
 ls -l /dev/shm/streamframe_frames    # size = 64 + 3*(16 + w*h*4)
+tail /tmp/vrstream-layer.log         # "vrcap 2 loaded", then one line per kind of capture
 ```
+
+The file appears with the first viewer: the layer rests until somebody asks for a picture.
 
 If it is missing, the layer never ran in the process that presents — the compositor was usually started
 before the manifest existed.

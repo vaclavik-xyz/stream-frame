@@ -99,6 +99,11 @@ class Quality:
             share = min(self._factor, self._cpu)
             return wanted if share >= 1.0 else max(min(FLOOR, wanted), int(wanted * share))
 
+    def ceiling(self, wanted: int) -> int:
+        """The most that good connections can bring back."""
+        with self._lock:
+            return wanted if self._cpu >= 1.0 else max(min(FLOOR, wanted), int(wanted * self._cpu))
+
     def note(self) -> str:
         """Why the quality is lowered, "" when it is not."""
         with self._lock:

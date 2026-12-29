@@ -679,10 +679,13 @@
   }, 1000);
 
   // status polling doubles as the keep-alive for the on-demand encoder
+  let still = 0;
   function pollStatus() {
     fetch(qs("status?t=" + Date.now())).then((r) => r.json()).then((j) => {
       status = j;
-      if (j.fps < 5) say("VR is not rendering — put the headset on or start a game");
+      // capture starts with the first viewer, so one empty answer means nothing yet
+      still = j.fps < 5 ? still + 1 : 0;
+      if (still > 1) say("VR is not rendering — put the headset on or start a game");
       else if (v.currentTime > 0) say("");
       // the playlist keeps rolling from the last frames, so the server is the only honest clock
       const pic = j.picture || {};
@@ -1123,6 +1126,7 @@
     const fpsList = [30, 40, 60, 72, 90];
     if (!fpsList.includes(s.fps)) fpsList.push(s.fps);
     panelBody.appendChild(choice("fps", "frame rate", fpsList.sort((a, b) => a - b), s.fps));
+    if (s.height) panelBody.appendChild(choice("height", "lines — 1080 is sharper and wants 12 Mbit/s or more", lim.height.values, s.height));
     panelBody.appendChild(choice("layout", "layout", data.layouts, s.layout));
 
     panelBody.appendChild(section("Encoder"));
@@ -1269,9 +1273,9 @@
     if (list[padSel]) list[padSel].classList.add("padsel");
   }
   function padMove(step) {
+    setChromeHidden(false);            // a selection you cannot see is not a selection
     const list = padList();
     if (!list.length) return;
-    setChromeHidden(false);            // a selection you cannot see is not a selection
     padSel = padSel < 0 ? (step > 0 ? 0 : list.length - 1)
                         : (padSel + step + list.length) % list.length;
     padPaint();
@@ -1297,8 +1301,8 @@
       return;
     }
     if (name === "back") {
+      if (document.getElementById("qrbox").classList.contains("on")) return closeShare();   // the top one first
       if (panel.classList.contains("on")) return closePanel();
-      if (document.getElementById("qrbox").classList.contains("on")) return closeShare();
       padSel = -1; padPaint(); return;
     }
     if (name === "X") return clipNow();

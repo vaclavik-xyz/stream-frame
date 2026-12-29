@@ -27,17 +27,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: install vulkan headers
-        run: sudo apt-get update && sudo apt-get install -y libvulkan-dev
+      - name: install vulkan headers and a software driver
+        run: sudo apt-get update && sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers python3-pytest
       - name: build layer
-        run: make layer
+        run: make layer layer-test
+      - name: capture from a process that presents to nothing
+        run: |
+          python3 -m pytest -v tests/test_layer.py | tee layer.txt
+          # skipped means the driver did not come up, and then this job has tested nothing
+          grep -q " PASSED" layer.txt && ! grep -q " SKIPPED" layer.txt
       - name: build the hardware encoder helper
         run: make sfenc && ! ./build/sfenc --probe   # no such chip here, and it has to say so
-      - name: layer exports the entrypoints the loader looks for
-        run: |
-          nm -D --defined-only build/libvrcap.so | grep -q cap_NegotiateLoaderLayerInterfaceVersion
-          nm -D --defined-only build/libvrcap.so | grep -q cap_QueuePresentKHR
-          nm -D --defined-only build/libvrcap.so | grep -q cap_GetInstanceProcAddr
+      - name: layer exports what the loader looks for
+        run: nm -D --defined-only build/libvrcap.so | grep -q cap_NegotiateLoaderLayerInterfaceVersion
 
   smoke:
     # no GPU and no ffmpeg here: this would have caught the SIGTERM deadlock and the

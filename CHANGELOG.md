@@ -7,6 +7,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Changed
+- **The capture layer no longer slows the compositor.** Time inside its present call fell from 3.6 ms to
+  0.06 ms per frame, and to nothing while nobody watches. It reads from cached memory, copies on a thread of
+  its own and captures only the part that is shown. Needs one restart of SteamVR after the update; the new
+  daemon also works with the old layer.
+- **1080p** (`--height 1080`, or in the settings), from the compositor's full resolution.
 - **The quality follows the connection.** Players report losses and freezes every second; the bitrate drops
   to what gets through and climbs back when the signal does. On the video chip it changes while running. The
   weakest live viewer decides, because there is one encode for everybody. `--no-adapt` or the switch in the

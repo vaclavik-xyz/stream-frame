@@ -8,8 +8,6 @@
     "implementation_version": "1",
     "description": "Stream Frame: mirror compositor present frames into a POSIX shared-memory ring",
     "functions": {
-      "vkGetInstanceProcAddr": "cap_GetInstanceProcAddr",
-      "vkGetDeviceProcAddr": "cap_GetDeviceProcAddr",
       "vkNegotiateLoaderLayerInterfaceVersion": "cap_NegotiateLoaderLayerInterfaceVersion"
     },
     "instance_extensions": [],
