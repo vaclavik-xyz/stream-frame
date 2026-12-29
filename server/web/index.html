@@ -48,6 +48,8 @@
   #chips .live b { color:var(--rec); font-weight:600; font-size:9.5px; letter-spacing:.13em; text-transform:uppercase; }
   #chips .live i, #chips .rec i { width:6px; height:6px; border-radius:50%; background:var(--rec); }
   #chips .live i { animation:pulse 2.6s var(--ease) infinite; }
+  #chips .live.slow b { color:var(--warn); }
+  #chips .live.slow i { background:var(--warn); animation:none; }
   #chips .rec { color:#d8b4b4; }
   #chips .ok { color:var(--accent); }
   #chips .late { color:var(--warn); }
@@ -223,7 +225,13 @@
   }
   @media (max-width: 520px) {
     /* the capsule already runs to the edge; a wordmark on top of it is just mud */
-    #mark { display:none; }
+    #mark, #chip-rate { display:none !important; }
+    /* on a phone the toolbar takes the whole top edge: everything else that lives there goes below it */
+    #stale { top:calc(66px + env(safe-area-inset-top)); left:12px; right:12px; transform:none;
+      max-width:none; border-radius:14px; line-height:1.35; }
+    #stale .ico { flex:none; }
+    #hud { top:calc(66px + env(safe-area-inset-top)); max-width:calc(100vw - 24px); white-space:pre-wrap; }
+    #stale.on ~ #hud { top:calc(150px + env(safe-area-inset-top)); }
   }
   @media (max-width: 420px) {
     #bar button { width:34px; height:32px; }
@@ -261,7 +269,7 @@
 <div id="film"></div>
 <div id="chips">
   <span class="live"><i></i><b>live</b></span>
-  <span id="chip-mode">hls</span>
+  <span id="chip-mode"></span>
   <span id="chip-fps"></span>
   <span id="chip-rate"></span>
   <span id="chip-age"></span>
@@ -313,10 +321,6 @@
   "use strict";
   const TOKEN = "__TOKEN__";
   const LAYOUT = "__LAYOUT__";
-  // explicit --webrtc-url wins, otherwise assume MediaMTX sits on the same host
-  const WHEP = ("__WEBRTC__" || (location.protocol + "//" + location.hostname + ":8889/vr"))
-               .replace(/\/+$/, "") + "/whep";
-
   const v = document.getElementById("v");
   const msg = document.getElementById("msg");
   const hud = document.getElementById("hud");
@@ -350,15 +354,19 @@
   document.addEventListener("pointerdown", () => { if (wantSound) unmute(); });
   paintSound();
 
-  const wantHls = location.hash.includes("hls") || new URLSearchParams(location.search).has("hls");
-  const isApple = /iPad|iPhone|iPod/.test(navigator.userAgent);
-  let mode = wantHls || isApple || !window.RTCPeerConnection ? "hls" : "webrtc";
+  // Two ways to watch. WebRTC is live; HLS is seconds behind and exists for the day WebRTC cannot get
+  // through. So everybody starts on WebRTC, iPhones included, and a player that had to fall back keeps
+  // trying to get off HLS again. Only a viewer who asked for HLS (#hls, the button) is left there.
+  let wantHls = location.hash.includes("hls") || new URLSearchParams(location.search).has("hls");
+  const canRtc = !!window.RTCPeerConnection;
+  let mode = wantHls || !canRtc ? "hls" : "webrtc";
 
   let lastTime = -1, lastMove = Date.now(), restarts = 0, restarting = false;
-  let status = null, pc = null, whepUrl = null, lastBytes = 0, kbps = 0;
+  let status = null, live = null, slowWhy = "", route = null;
+  const net = { ms: null, rtt: null, jitter: null, via: "", lost: 0 };
 
   const say = (text) => { if (msg.textContent !== text) msg.textContent = text; };
-  const beacon = (text) => { try { fetch(qs("log?e=" + encodeURIComponent(mode + " " + text))); } catch (e) {} };
+  const beacon = (text) => { try { fetch(qs("log?e=" + encodeURIComponent(mode + " " + text))).catch(() => {}); } catch (e) {} };
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   // ---------------------------------------------------------------- HLS
@@ -368,97 +376,244 @@
     v.src = qs("live.m3u8?t=" + Date.now());
     lastMove = Date.now(); lastTime = -1;
     const p = v.play();
-    if (p && p.catch) p.catch(() => say("tap the video to start"));
+    if (p && p.catch) p.catch((e) => { if (e.name === "NotAllowedError") say("tap the video to start"); });
   }
 
   function restartHls(why) {
     if (restarting) return;
     restarting = true; restarts++;
-    if (restarts >= 2 && !wantHls && window.RTCPeerConnection) {
-      beacon("hls keeps failing — switching to webrtc");
-      setMode("webrtc");
-      return;
-    }
     say("reconnecting (" + why + ")…");
     beacon(why + " restarts=" + restarts);
     try { v.pause(); } catch (e) {}
     v.removeAttribute("src"); v.load();
-    setTimeout(attachHls, 400 + Math.min(restarts * 300, 2500));
+    setTimeout(() => { if (mode === "hls") attachHls(); else restarting = false; },
+               400 + Math.min(restarts * 300, 2500));
+  }
+
+  // seconds between the headset and this screen; Safari knows the wall clock of the playlist
+  function hlsDelay() {
+    if (!v.currentTime) return null;
+    const start = v.getStartDate ? v.getStartDate().getTime() : NaN;
+    if (start > 0) return Math.max(0, (Date.now() - start) / 1000 - v.currentTime);
+    // Chrome does not say; players start three segments back, which is what was measured there too
+    return 3 * ((status && status.hls_time) || 1);
   }
 
   // ---------------------------------------------------------------- WebRTC (WHEP)
-  async function startWhep() {
-    say("connecting (webrtc)…");
-    pc = new RTCPeerConnection({ iceServers: [] });
-    pc.addTransceiver("video", { direction: "recvonly" });
-    pc.addTransceiver("audio", { direction: "recvonly" });
-    pc.ontrack = (ev) => {
-      if (ev.streams && ev.streams[0]) v.srcObject = ev.streams[0];
-      v.play().catch(() => say("tap the video to start"));
-      restarts = 0;
-    };
-    pc.onconnectionstatechange = () => {
-      if (pc.connectionState === "failed" || pc.connectionState === "disconnected") {
-        beacon("pc " + pc.connectionState);
-        teardown(); setTimeout(() => (mode === "webrtc" ? startWhep().catch(fallbackHls) : null), 1500);
+  const tailnet = (ip) => /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip) || /^fd7a:115c:a1e0:/i.test(ip);
+
+  // Browsers rank addresses by their own rules and like a tunnel's IPv6 best, so a television on the
+  // same Wi-Fi ended up streaming through the tailnet. Hold the tunnel back until the near ones had a go.
+  function splitCandidates(sdp) {
+    const far = [];
+    let mid = 0;
+    const near = sdp.split("\r\n").filter((line) => {
+      if (line.startsWith("a=mid:")) mid = line.slice(6);
+      const c = /^a=(candidate:\S+ \d+ \S+ \d+ (\S+) .*)$/.exec(line);
+      if (!c || !tailnet(c[2])) return true;
+      far.push({ candidate: c[1], sdpMid: String(mid) });
+      return false;
+    }).join("\r\n");
+    return { near, far };
+  }
+
+  // Picture and sound in one stream are played in step, which means the picture waits for the sound's
+  // buffer. Two stream names, no waiting: sound lands a few hundredths later, nobody can hear that.
+  function unlinkSound(sdp) {
+    return sdp.split(/(?=^m=)/m).map((part) => part.startsWith("m=audio")
+      ? part.replace(/^(a=msid:)\S+/m, "$1sound").replace(/^(a=ssrc:\d+ msid:)\S+/gm, "$1sound") : part).join("");
+  }
+
+  // One complete attempt: resolves with a connection that is delivering, or throws and cleans up.
+  async function openRtc(patience) {
+    const pc = new RTCPeerConnection({ iceServers: [] });
+    const s = { pc, whep: null, stream: new MediaStream() };
+    try {
+      pc.addTransceiver("video", { direction: "recvonly" });
+      pc.addTransceiver("audio", { direction: "recvonly" });
+      pc.ontrack = (ev) => {
+        s.stream.addTrack(ev.track);
+        // a track nobody plays is not decoded, and a decoded frame is what we are waiting for
+        if (!s.sink) { s.sink = document.createElement("video"); s.sink.muted = s.sink.playsInline = true;
+          s.sink.srcObject = s.stream; s.sink.play().catch(() => {}); }
+        // a game is watched live: play what has arrived instead of saving some up
+        try { ev.receiver.jitterBufferTarget = 0; } catch (e) {}
+        try { ev.receiver.playoutDelayHint = 0; } catch (e) {}
+      };
+      await pc.setLocalDescription(await pc.createOffer());
+      if (pc.iceGatheringState !== "complete") {        // no servers to ask: this takes milliseconds
+        await Promise.race([sleep(700), new Promise((res) => pc.addEventListener("icegatheringstatechange",
+          () => pc.iceGatheringState === "complete" && res()))]);
       }
+      let res;
+      for (const until = Date.now() + patience; ;) {    // the encoder may still be waking up
+        res = await fetch(qs("whep"), { method: "POST", headers: { "Content-Type": "application/sdp" },
+                                        body: pc.localDescription.sdp });
+        if (res.ok) break;
+        if (Date.now() > until || [400, 401, 403, 502].includes(res.status)) throw new Error("server says " + res.status);
+        await sleep(500);
+      }
+      s.whep = res.headers.get("Location");
+      const { near, far } = splitCandidates(unlinkSound(await res.text()));
+      await pc.setRemoteDescription({ type: "answer", sdp: near });
+      const up = () => pc.connectionState === "connected";
+      const wait = async (ms) => { for (const end = Date.now() + ms; !up() && Date.now() < end;) await sleep(30); return up(); };
+      const nearby = near.includes("a=candidate:");
+      if (!(nearby && await wait(far.length ? 1500 : 6000))) {
+        for (const c of far) await pc.addIceCandidate(c).catch(() => {});
+        if (!(far.length && await wait(6000))) throw new Error("no route for live video");
+      }
+      // connected is not the same as watching: only a decoded frame proves this browser can play it
+      const frames = async () => { let n = 0; (await pc.getStats()).forEach((r) => {
+        if (r.type === "inbound-rtp" && r.kind === "video") n = r.framesDecoded || 0; }); return n; };
+      // the server repeats the last picture ten times a second, so one arrives even in an idle headset
+      for (const end = Date.now() + 5000; !(await frames());) {
+        if (Date.now() > end) throw new Error("connected, but no picture arrived");
+        await sleep(50);
+      }
+      return s;
+    } catch (err) { closeRtc(s); throw err; }
+  }
+
+  function closeRtc(s) {
+    if (!s) return;
+    s.pc.onconnectionstatechange = null;
+    if (s.sink) { s.sink.srcObject = null; s.sink = null; }
+    try { s.pc.close(); } catch (e) {}
+    if (s.whep) { fetch(qs(s.whep.replace(/^\//, "")), { method: "DELETE" }).catch(() => {}); s.whep = null; }
+  }
+
+  function adopt(s) {
+    if (mode === "hls") { try { v.pause(); } catch (e) {} v.removeAttribute("src"); }
+    mode = "webrtc"; live = s; slowWhy = ""; net.last = null; net.seen = Date.now();
+    v.srcObject = s.stream;
+    if (s.sink) { s.sink.srcObject = null; s.sink = null; }
+    v.play().catch((e) => { if (e.name === "NotAllowedError") say("tap the video to start"); });
+    s.pc.onconnectionstatechange = async () => {
+      const state = s.pc.connectionState;
+      if (state === "disconnected") {                   // Wi-Fi roaming often heals by itself
+        await sleep(1500);
+        if (live !== s || s.pc.connectionState === "connected") return;
+      } else if (state !== "failed") return;
+      reconnect("connection " + state);
     };
+    say(""); syncModeButton(); renderChips();
+  }
 
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    await new Promise((res) => {                 // non-trickle: wait for candidates
-      if (pc.iceGatheringState === "complete") return res();
-      const done = () => pc.iceGatheringState === "complete" && res();
-      pc.addEventListener("icegatheringstatechange", done);
-      setTimeout(res, 2500);
+  let connecting = 0;
+  async function startWebrtc() {
+    const turn = ++connecting;
+    let why = "";
+    for (let tries = 0; tries < 2; tries++) {
+      say(tries ? "still connecting…" : "connecting…");
+      try {
+        const s = await openRtc(12000);
+        if (turn !== connecting) return closeRtc(s);
+        return adopt(s);
+      } catch (err) { why = (err && err.message) || "failed"; beacon("webrtc: " + why); }
+      if (turn !== connecting) return;
+    }
+    mode = "hls"; slowWhy = why;
+    syncModeButton(); say(""); attachHls(); renderChips();
+  }
+
+  function reconnect(why) {
+    beacon(why);
+    const old = live; live = null;
+    closeRtc(old);
+    if (mode === "webrtc") startWebrtc();
+  }
+
+  // stuck on the slow path without having asked for it: look for a way back
+  setInterval(async () => {
+    if (mode !== "hls" || wantHls || !canRtc) return;
+    const turn = ++connecting;
+    try {
+      const s = await openRtc(0);                         // resolves on a decoded frame, so no black flash
+      if (turn !== connecting || mode !== "hls" || wantHls) return closeRtc(s);
+      beacon("back on webrtc");
+      adopt(s);
+    } catch (e) { slowWhy = (e && e.message) || slowWhy; }
+  }, 15000);
+
+  // ---------------------------------------------------------------- how late, and which way
+  const NAMES = { lan: "same network", hotspot: "headset hotspot", usb: "USB cable", local: "this machine", tailnet: "Tailscale" };
+  const refreshRoute = () => fetch(qs("api/route")).then((r) => (r.ok ? r.json() : null))
+    .then((r) => { route = r || route; }).catch(() => {});
+  refreshRoute(); setInterval(refreshRoute, 20000);
+
+  function describeRoute() {
+    let kind = "", relay = "", direct = null;
+    if (mode === "webrtc" && net.via && route) {
+      const hit = (route.addresses || []).find((a) => a.address === net.via);
+      kind = hit ? hit.kind : tailnet(net.via) ? "tailnet" : "lan";
+    } else if (route) kind = route.kind;
+    if (kind === "tailnet" && route) { relay = route.relay || ""; direct = route.direct; }
+    const far = kind === "tailnet" && direct === false;
+    const label = far ? "Tailscale relay" + (relay ? " (" + relay + ")" : "") :
+      kind === "lan" && route && route.routed ? "through another router" : (NAMES[kind] || "");
+    const join = route && route.wifi ? "Connect this device to the headset's Wi-Fi “" + route.wifi + "”" :
+      "Connect this device to the same Wi-Fi as the headset";
+    const advice = far ? "This device is not on the headset's network, so the picture takes a detour over the internet. " +
+      join + ", or use the headset's hotspot." : "";
+    return { kind, label, advice };
+  }
+
+  setInterval(async () => {
+    const s = live;
+    if (!s || mode !== "webrtc") return;
+    let video = null, pair = null;
+    const all = await s.pc.getStats().catch(() => null);
+    if (!all || live !== s) return;
+    all.forEach((r) => {
+      if (r.type === "inbound-rtp" && r.kind === "video") video = r;
+      if (r.type === "transport" && r.selectedCandidatePairId) pair = all.get(r.selectedCandidatePairId);
     });
-
-    const res = await fetch(WHEP, {
-      method: "POST",
-      headers: { "Content-Type": "application/sdp" },
-      body: pc.localDescription.sdp,
-    });
-    if (!res.ok) throw new Error("whep " + res.status);
-    whepUrl = res.headers.get("Location") || null;
-    await pc.setRemoteDescription({ type: "answer", sdp: await res.text() });
-    say("");
-  }
-
-  function teardown() {
-    if (pc) { try { pc.close(); } catch (e) {} pc = null; }
-    if (whepUrl) { try { fetch(new URL(whepUrl, WHEP).href, { method: "DELETE" }); } catch (e) {} whepUrl = null; }
-    v.srcObject = null;
-  }
-
-  function fallbackHls(err) {
-    beacon("webrtc failed: " + (err && err.message));
-    mode = "hls"; syncModeButton();
-    say("webrtc unavailable — using HLS");
-    attachHls();
-  }
-
-  function startWebrtc() {
-    startWhep().catch(fallbackHls);
-  }
+    if (!pair) all.forEach((r) => { if (r.type === "candidate-pair" && r.nominated && r.state === "succeeded") pair = r; });
+    if (pair) {
+      net.rtt = pair.currentRoundTripTime != null ? pair.currentRoundTripTime * 1000 : net.rtt;
+      const remote = all.get(pair.remoteCandidateId);
+      net.via = (remote && (remote.address || remote.ip)) || net.via;
+    }
+    if (!video) {
+      if (Date.now() - net.seen > 3000 && status && status.encoder) { net.seen = Date.now(); reconnect("connected but no picture"); }
+      return;
+    }
+    const last = net.last; net.last = video;
+    if (last && video.framesDecoded > last.framesDecoded) {
+      net.seen = Date.now();
+      const per = (key, n) => ((video[key] || 0) - (last[key] || 0)) / Math.max(1, n) * 1000;
+      net.jitter = per("jitterBufferDelay", video.jitterBufferEmittedCount - last.jitterBufferEmittedCount);
+      const decode = per("totalDecodeTime", video.framesDecoded - last.framesDecoded);
+      net.lost = video.packetsLost || 0;
+      const encode = status && status.encode_ms != null ? status.encode_ms : 15;
+      // the pieces a page can measure, plus what it cannot: picking the frame up and putting it on the
+      // screen. scripts/latency_bench.py reads the true number out of the picture; the rest came to 38 ms.
+      net.ms = encode + (net.rtt || 0) / 2 + net.jitter + decode + 38;
+    } else if (Date.now() - net.seen > 3000 && status && status.encoder) {
+      net.seen = Date.now();
+      reconnect("connected but no picture");
+    }
+  }, 1000);
 
   // ---------------------------------------------------------------- mode
   function syncModeButton() {
     const hls = mode === "hls";
     modeBtn.innerHTML = '<svg class="ico"><use href="#' + (hls ? "i-layers" : "i-bolt") + '"/></svg>';
-    modeBtn.title = hls ? "HLS — switch to WebRTC (m)" : "WebRTC — switch to HLS (m)";
+    modeBtn.title = hls ? "delayed (HLS) — switch to live (m)" : "live (WebRTC) — switch to the delayed stream (m)";
     modeBtn.setAttribute("aria-label", modeBtn.title);
   }
 
-  function setMode(next) {
-    if (next === mode) return;
-    teardown();
+  modeBtn.onclick = () => {
+    connecting++;
+    const old = live; live = null; closeRtc(old);
     try { v.pause(); } catch (e) {}
-    v.removeAttribute("src"); v.load();
-    mode = next; syncModeButton(); restarts = 0;
+    v.srcObject = null; v.removeAttribute("src"); v.load();
+    wantHls = mode !== "hls" || !canRtc; slowWhy = ""; restarts = 0;
+    mode = wantHls ? "hls" : "webrtc";
+    syncModeButton(); renderChips();
     if (mode === "hls") attachHls(); else startWebrtc();
-  }
-
-  modeBtn.onclick = () => setMode(mode === "hls" ? "webrtc" : "hls");
+  };
 
   // ---------------------------------------------------------------- events
   v.addEventListener("error", () => {
@@ -482,20 +637,25 @@
   }, 1000);
 
   // status polling doubles as the keep-alive for the on-demand encoder
-  setInterval(() => {
+  function pollStatus() {
     fetch(qs("status?t=" + Date.now())).then((r) => r.json()).then((j) => {
       status = j;
       if (j.fps < 5) say("VR is not rendering — put the headset on or start a game");
-      else if (v.currentTime > 0 || (pc && pc.connectionState === "connected")) say("");
+      else if (v.currentTime > 0) say("");
       // the playlist keeps rolling from the last frames, so the server is the only honest clock
       const pic = j.picture || {};
+      const way = describeRoute();
       if (pic.frozen && pic.age != null) showStale("picture frozen — last frame " + pic.age.toFixed(0) + " s ago");
-      else if (pic.age != null && pic.age > 3) showStale("picture is " + pic.age.toFixed(0) + " s old");
+      else if (mode === "hls" && !wantHls && v.currentTime > 0) showStale("Delayed picture: live video did not get through (" +
+        (slowWhy || "not supported here") + "). " + (way.advice || "Trying again every few seconds."));
+      else if (way.advice) showStale(way.advice);
       else showStale("");
       renderHud();
       renderChips();
     }).catch(() => {});
-  }, 3000);
+  }
+  pollStatus();
+  setInterval(pollStatus, 3000);
 
   const toastEl = document.getElementById("toast");
   const toastText = document.getElementById("toast-text");
@@ -542,13 +702,19 @@
 
   function renderHud() {
     if (!hud.classList.contains("on") || !status) return;
+    const way = describeRoute();
     let transport;
     if (mode === "hls") {
-      const buffered = v.buffered.length ? (v.buffered.end(v.buffered.length - 1) - v.currentTime) : 0;
-      transport = "hls   buffer " + buffered.toFixed(1) + " s\n";
+      const late = hlsDelay();
+      transport = "path      HLS" + (late != null ? "  <b>≈ " + late.toFixed(1) + "</b> s behind" : "") + "\n";
     } else {
-      transport = "webrtc  " + (pc ? pc.connectionState : "off") + "\n";
+      transport = "path      WebRTC  " + (live ? live.pc.connectionState : "off") + "\n" +
+        "delay     " + (net.ms != null ? "<b>≈ " + Math.round(net.ms) + "</b> ms  (encode " +
+          (status.encode_ms != null ? Math.round(status.encode_ms) : "?") + ", network " +
+          Math.round((net.rtt || 0) / 2) + ", buffer " + Math.round(net.jitter || 0) + ")" : "measuring") + "\n" +
+        "lost      " + net.lost + " packets\n";
     }
+    transport += "route     " + (way.label || "unknown") + (net.via && mode === "webrtc" ? "  " + net.via : "") + "\n";
     hud.innerHTML =
       "capture   <b>" + status.fps.toFixed(1) + "</b> fps\n" +
       "encoder   " + (status.encoder ? "<b>on</b>" : "off") + "  " + (status.bitrate || "") + "  " + LAYOUT + "\n" +
@@ -696,18 +862,23 @@
     addEventListener(name, wake, { passive: true }));
 
   function renderChips() {
-    chipMode.textContent = mode === "hls" ? "hls" : "webrtc";
+    const way = describeRoute();
+    const label = document.querySelector("#chips .live b");
+    label.textContent = mode === "hls" ? "delayed" : "live";
+    label.parentElement.classList.toggle("slow", mode === "hls");
+    chipMode.textContent = way.label;
     if (Date.now() - lastActivity > 4000 && !panel.classList.contains("on")) chipsEl.classList.add("idle");
     if (!status) return;
     const height = v.videoHeight || 0;
     chipFps.textContent = (height ? height + "p" : (status.encoder ? "encoding" : "no signal")) +
                           (status.fps ? " · " + Math.round(status.fps) + " fps" : "");
     chipRate.textContent = status.bitrate || "";
-    const pic = status.picture || {};
-    chipAge.textContent = pic.age == null ? "" :
-      (pic.age < 1 ? "in sync" : pic.age.toFixed(0) + " s behind");
-    chipAge.classList.toggle("ok", pic.age != null && pic.age < 1);
-    chipAge.classList.toggle("late", pic.age != null && pic.age >= 3);
+    const late = mode === "hls" ? hlsDelay() : (live && net.ms != null ? net.ms / 1000 : null);
+    chipAge.textContent = late == null ? "" :
+      late < 1 ? Math.round(late * 1000) + " ms" : "≈ " + late.toFixed(1) + " s behind";
+    chipAge.title = "from the headset to this screen";
+    chipAge.classList.toggle("ok", late != null && late < 0.2);
+    chipAge.classList.toggle("late", late != null && late >= 1);
     document.getElementById("clip").classList.toggle("off", status.clip_window === 0);
     const rec = status.record || {};
     const on = !!(rec.enabled && status.encoder);
@@ -1108,19 +1279,23 @@
       }
     }
   }
-  // Neither requestAnimationFrame nor setInterval survives a tab that the browser decides is
-  // background — rAF stops outright and timers drop to once a second, which is how a quick tap
-  // lands between two polls and simply vanishes. A message-channel pump keeps its own pace
-  // whatever the visibility state is; the timestamp guard keeps it from spinning hot.
+  // A tab the browser takes for background gets its timers cut to one a second, and a quick tap lands
+  // between two polls. A worker's timer is left alone, so it keeps the pace; it only runs while a pad is
+  // connected. (This used to be a message loop without a pause, which kept one core busy all the time.)
   if (navigator.getGamepads) {
-    let padNext = 0;
-    const pump = new MessageChannel();
-    pump.port1.onmessage = () => {
-      const now = performance.now();
-      if (now >= padNext) { padNext = now + 8; padPoll(); }
-      pump.port2.postMessage(0);
+    let ticker = null;
+    const padWatch = () => {
+      const present = Array.from(navigator.getGamepads()).some((gp) => gp && gp.connected);
+      if (present && !ticker) {
+        const code = URL.createObjectURL(new Blob(["setInterval(() => postMessage(0), 12)"], { type: "text/javascript" }));
+        ticker = new Worker(code);
+        ticker.onmessage = padPoll;
+      } else if (!present && ticker) { ticker.terminate(); ticker = null; }
     };
-    pump.port2.postMessage(0);
+    addEventListener("gamepadconnected", padWatch);
+    addEventListener("gamepaddisconnected", padWatch);
+    setInterval(padWatch, 1000);
+    padWatch();
   }
 
   document.getElementById("settings").onclick = () =>

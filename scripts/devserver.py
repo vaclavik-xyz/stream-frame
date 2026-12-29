@@ -44,7 +44,6 @@ class DevServer(ThreadingHTTPServer):
 class Dev(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     upstream = "http://127.0.0.1:8101"
-    whep = "http://127.0.0.1:8889/vr/whep"      # MediaMTX behind the same host; proxied to stay same-origin
     fake = {}          # the last settings the panel was shown; only this process ever writes it
 
     def log_message(self, format, *args):        # noqa: A002 - the stdlib spells it this way
@@ -101,10 +100,10 @@ class Dev(BaseHTTPRequestHandler):
             self._json(502, {"error": f"upstream {url} unreachable: {err}"})
 
     def _whep(self, method):
-        """Proxy the WebRTC handshake too, so the dev page is same-origin and needs no CORS luck."""
+        """The WebRTC handshake belongs to the real daemon, which passes it on to MediaMTX."""
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else None
-        req = urllib.request.Request(self.whep, data=body, method=method)
+        req = urllib.request.Request(self.upstream + self.path, data=body, method=method)
         if self.headers.get("Content-Type"):
             req.add_header("Content-Type", self.headers["Content-Type"])
         try:
@@ -116,7 +115,7 @@ class Dev(BaseHTTPRequestHandler):
         except urllib.error.HTTPError as err:
             self._send(err.code, err.read(), err.headers.get("Content-Type", "text/plain"))
         except Exception as err:
-            self._json(502, {"error": f"WHEP upstream {self.whep} unreachable: {err}"})
+            self._json(502, {"error": f"upstream {self.upstream} unreachable: {err}"})
 
     # ------------------------------------------------------------------ routes
     def do_GET(self):
@@ -126,7 +125,6 @@ class Dev(BaseHTTPRequestHandler):
                 html = fh.read()
             # what the daemon substitutes when it serves the page
             html = (html.replace(b"__TOKEN__", b"")
-                        .replace(b'"__WEBRTC__"', b'(location.origin + "/vr")')
                         .replace(b"__LAYOUT__", b"mono-flat"))
             return self._send(200, html, "text/html; charset=utf-8")
         if path == "/api/settings" and self.fake:
@@ -142,7 +140,7 @@ class Dev(BaseHTTPRequestHandler):
     do_HEAD = do_GET
 
     def do_DELETE(self):
-        if urllib.parse.urlparse(self.path).path == "/vr/whep":
+        if urllib.parse.urlparse(self.path).path.startswith("/whep/"):
             return self._whep("DELETE")
         self._json(404, {"error": "nothing here"})
 
@@ -151,7 +149,7 @@ class Dev(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
-        if path == "/vr/whep":
+        if path == "/whep":
             return self._whep("POST")
         if path == "/api/clip":
             return self._forward("POST", self.upstream + self.path)
@@ -184,13 +182,9 @@ def main():
     ap.add_argument("--bind", default="0.0.0.0")
     ap.add_argument("--upstream", default="http://127.0.0.1:8101",
                     help="a running daemon whose picture and /status are proxied")
-    ap.add_argument("--whep", default="",
-                    help="MediaMTX WHEP endpoint (default: same host as --upstream, port 8889)")
     args = ap.parse_args()
 
     Dev.upstream = args.upstream.rstrip("/")
-    host = urllib.parse.urlparse(Dev.upstream).hostname or "127.0.0.1"
-    Dev.whep = args.whep or f"http://{host}:8889/vr/whep"
     server = DevServer((args.bind, args.port), Dev)
     print(f"dev page  http://127.0.0.1:{args.port}/")
     print(f"upstream  {Dev.upstream}   (POST /api/settings stays local, /api/clip is forwarded)")

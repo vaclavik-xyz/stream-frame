@@ -113,12 +113,13 @@ class SteadyEncoder:
     def __init__(self):
         self.stops = 0
         self.frames = 0
+        self.sessions = 0
 
     def stop(self, wait: float = 0.0):
         self.stops += 1
 
     def ensure(self):
-        pass
+        self.sessions += 1
 
     def alive(self):
         return True
@@ -132,11 +133,31 @@ class ProducingEncoder(SteadyEncoder):
         self.starts = 0
 
     def ensure(self):
+        super().ensure()
         self.starts += 1
 
     def alive(self):
         self.frames += 5                      # every look sees fresh frames
         return True
+
+
+class SlowlyReportingEncoder(SteadyEncoder):
+    """The hardware helper: its counter jumps once a second, not at every look."""
+
+    def __init__(self):
+        super().__init__()
+        self.born = time.time()
+
+    def alive(self):
+        self.frames = int(time.time() - self.born) * 60
+        return True
+
+
+def test_a_counter_that_moves_in_steps_is_believed_too(tmp_path):
+    runtime, _ = make_runtime(tmp_path, SlowlyReportingEncoder())
+    began = time.time()
+    assert runtime.change({"bitrate": "3M"})["restarted"] is True
+    assert time.time() - began < 4                             # eight seconds of "applying…" before
 
 
 class DyingEncoder(SteadyEncoder):

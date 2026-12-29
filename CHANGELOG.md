@@ -6,7 +6,31 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Live video by default on every device, iPhones included, with sound at 53 ms from the headset to a laptop
+  over Wi-Fi (241 ms and growing before). See [docs/latency.md](docs/latency.md).
+- The Steam Frame's video chip encodes (`bin/sfenc`): 0.27 CPU cores instead of 1.45. x264 takes over where
+  it cannot. `--encoder x264` turns it off.
+- The player shows the real delay and the route, explains a fallback to HLS, and leaves HLS by itself.
+- HLS segments are 1 s long: 2-3 s behind instead of 6.
+- The WebRTC handshake moved to `http://<host>:8101/whep`; port 8889 is on loopback now. Remove an old
+  `--webrtc-url` / `STREAMFRAME_WEBRTC` that points at the headset: it is only for MediaMTX elsewhere. **Media needs port
+  8189, UDP or TCP.**
+
+### Security
+- Only the headset itself can publish to MediaMTX. Anybody on the network could replace the picture.
+- RTMP, SRT and MoQ listeners are off; they were open without being used.
+- Other web sites can no longer read answers (the hotspot password among them) or change settings through
+  a viewer's browser.
+
 ### Fixed
+- A fresh install captured nothing: the layer waited for `VRSTREAM_CAP`, the installer set `STREAMFRAME_CAP`.
+- A missing sound device stopped the picture as well.
+- A capture ring that changed its size was fed to the encoder as noise.
+- The last MP4 chunk could lose its index at shutdown.
+- An encoder restart cost live viewers eight seconds; it is 0.3 s now.
+- The controller poll kept one CPU core busy in every open player.
+- On a phone, warnings and stats covered the toolbar.
 - The capture layer read its on/off flag from `VRSTREAM_CAP_` — suffix concatenation on an empty
   suffix — so a unit exporting `VRSTREAM_CAP=1` was silently `capture=off`: no ring, no picture,
   no error. The bare name is now read as the bare name.
@@ -14,8 +38,8 @@ All notable changes to this project are documented here. The format follows
 ### Added
 - The player page can be driven without a mouse: the d-pad walks a selection across the toolbar,
   A presses, B steps back, up/down is volume, X clips. The 8BitDo Pro 2 on the Deck is seen twice
-  (itself and Steam's virtual pad), so presses are latched per action, and the poll runs on a
-  message-channel pump because a throttled overlay tab loses quick taps between timer ticks.
+  (itself and Steam's virtual pad), so presses are latched per action, and the poll is
+  paced by a worker because a throttled overlay tab loses quick taps between timer ticks.
 - B is not bound on purpose — in Steam's overlay browser it closes the page — so stepping back sits
   on View / LB, and the d-pad walks the settings panel's fields while that panel is open.
 - `deck-stream.sh start` now follows the session it is in: in Game Mode it opens the player page in

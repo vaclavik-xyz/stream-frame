@@ -11,7 +11,8 @@
 //   STREAMFRAME_CAP_FPS=60            frame rate cap
 //   STREAMFRAME_CAP_SHM=/streamframe_frames   shm ring name (POSIX shm_open)
 //   STREAMFRAME_CAP_MAX=0             stop after N frames (0 = unlimited)
-// The old VRSTREAM_CAP* names are still read, so a unit written for the previous name keeps working.
+// The old VRSTREAM_CAP_* names are still read for everything but the switch itself: the Vulkan loader
+// decides whether to load this layer, and it looks for STREAMFRAME_CAP=1 as the manifest says.
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -117,8 +118,8 @@ static double now_s(void) {
     return ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
-/* STREAMFRAME_CAP_<suffix> first, then the old VRSTREAM_CAP_<suffix>: the layer is loaded by the
- * compositor at startup, so a unit that still says VRSTREAM_CAP must keep working across the rename.
+/* STREAMFRAME_CAP_<suffix> first, then the old VRSTREAM_CAP_<suffix>, for units written before the
+ * rename (with their old manifest, which is the one that asks for VRSTREAM_CAP).
  * An empty suffix is the on/off flag itself, so it takes the bare name — appending the underscore
  * asks for VRSTREAM_CAP_ and quietly reads capture=off no matter what the unit exports. */
 static const char *cap_env(const char *suffix) {

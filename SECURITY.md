@@ -6,11 +6,18 @@ leaves the LAN unless you point something at it.
 
 ## What it listens on
 
-- `0.0.0.0:8101` — the HTTP server: player page, HLS segments, `/status`,
+- `0.0.0.0:8101` — the HTTP server: player page, WebRTC handshake (`/whep`), HLS segments, `/status`,
   `/api/settings`, `/api/clip`, recordings, gaze feed.
-- `0.0.0.0:8554` and `:8889` — MediaMTX, when you run the RTSP/WebRTC path:
-  RTSP for mpv/VLC, WebRTC for browsers.
-- `127.0.0.1:9997` — the MediaMTX control API, on loopback only.
+- `0.0.0.0:8189` (UDP and TCP) — WebRTC media. Useless without a handshake, which goes through 8101.
+- `0.0.0.0:8554` — RTSP for mpv/VLC. Anybody on the network can watch here, token or not; only this
+  machine can publish. Set `rtspAddress: 127.0.0.1:8554` in `config/mediamtx.yml` if you do not use it.
+- `127.0.0.1:8889`, `127.0.0.1:9997` — MediaMTX's handshake and control API, on loopback only.
+
+## Other web sites
+
+A page open in a browser on your network can send requests to the headset. Answers carry no CORS
+permission, changes from another origin are refused, and so are requests under a host name that is not an
+address or a local name (`--allow-host` adds one).
 
 ## Authentication
 
@@ -22,7 +29,7 @@ If you pass `--token` (or set `TOKEN` in the environment), every request must ca
 either as `?token=...` or in the `streamframe_token` cookie the page sets for
 you. Three routes stay open on purpose: `/wake` (MediaMTX calls it to start the
 encoder on demand), `/qr.js` (a `<script src>` cannot carry a header) and
-`/healthz`. When no token is configured, nothing is gated at all.
+`/healthz`. The WebRTC handshake needs the token like everything else. When no token is configured, nothing is gated at all.
 
 Be aware of the limits of that: an HTTP token is sent in cleartext, it shows up
 in access logs and in browser history, and the cookie is not marked `Secure`

@@ -2,6 +2,18 @@
 
 Every entry below is a failure that actually happened during development, not a guess.
 
+## The picture is late
+
+Look at the bottom left corner: it says how late, over which way. `t` shows the parts.
+
+* **DELAYED** — HLS. The amber note says why live video did not get through; usually UDP and TCP port 8189
+  are blocked between the two devices.
+* **Tailscale relay** — the two devices are not on one network and the picture travels through a relay on
+  the internet. Join the headset's Wi-Fi or its hotspot. If both are at home, look for a second router:
+  compare `ip route` on the headset with the viewer's gateway. A router behind a router makes two networks;
+  put the second one into access point mode.
+* **A large `buffer`** — the Wi-Fi delivers in bursts. 5 or 6 GHz, or the headset's hotspot, helps.
+
 ## The page loads, the video never starts
 
 `/status` first: `fps` near 0 means the compositor is not presenting — the headset is off the head, or
@@ -53,10 +65,7 @@ watching". It asks MediaMTX for `/v3/paths/list` and counts `len(path["readers"]
 of session objects, not a number. Treating it as an int raises, is swallowed by the `except`, returns 0
 and kills the encoder mid-view.
 
-The other half of this bug is on the MediaMTX side: `runOnDemandCloseAfter` drops the publisher when the
-last reader leaves, and a tee slave that lost its publisher is closed **permanently** (`onfail=ignore`
-keeps HLS alive but never reconnects). Keep `runOnDemandCloseAfter: 0s` and let the daemon decide when to
-stop; the watchdog additionally notices a `ready: false` path and re-runs the encoder.
+Keep `runOnDemandCloseAfter: 0s` in MediaMTX as well, and let the daemon decide when to stop.
 
 ## The picture freezes after SteamVR restarts, `fps: 0`, encoder still running
 
@@ -81,11 +90,9 @@ systemctl --user status mediamtx.service
 curl -s http://127.0.0.1:9997/v3/paths/list | python3 -m json.tool | grep -E '"name"|"ready"'
 ```
 
-`ready: false` means nothing is publishing. The tee output needs `rtsp_transport=tcp` (default UDP
-silently drops on busy wifi) and the HLS child needs its options **inside** the bracket:
-`[f=hls:hls_segment_filename=/tmp/x/live%d.ts]/tmp/x/live.m3u8`. Move that option to the command line
-and ffmpeg exits immediately — and because the branch carries `onfail=ignore`, HLS may keep working
-while RTSP stays empty, which makes it look like a MediaMTX problem.
+`ready: false` means nothing is publishing. The encoder sends RTP to a loopback port and
+`server/rtsp_push.py` publishes it: look for `webrtc: cannot publish to …` in the daemon's log, and for
+`publishing` and `last_error` in `/status`. It reconnects by itself every half second.
 
 ## Sound is missing from the stream
 
@@ -97,8 +104,8 @@ while RTSP stays empty, which makes it look like a MediaMTX problem.
 * **Monitor source disabled.** Some configs hide monitors; `pactl list short sources | grep monitor`
   shows nothing → `pactl load-module module-remap-source master=<sink>.monitor` or enable
   `module-null-sink` monitoring.
-* **Browser WebRTC has no sound, HLS does.** That is expected: the audio is AAC, and browsers do not
-  play AAC inside WHEP. Use the HLS player (or mpv/VLC over RTSP) when you need the sound.
+* **Browser WebRTC has no sound, HLS does.** WebRTC needs Opus: check that `ffmpeg -encoders` lists
+  `libopus`, the daemon log says so when it does not.
 
 Check that the segments really carry audio before blaming the player:
 
@@ -193,10 +200,10 @@ never move, check `version` in `/status` first.
 `--token` guards the HTTP side (`/`, `/live.m3u8`, `.ts`, `/status`, `/gaze*` and `/log`); `/healthz` and
 `/wake` stay open so MediaMTX's `runOnDemand` keeps working. The page adds the token to its own beacon
 calls, so telemetry keeps arriving with `--token` on. The beacon log rotates at 1 MiB — `/tmp` is tmpfs on
-SteamOS and an unbounded append there is a way to fill RAM. RTSP (`:8554`), WebRTC (`:8889`)
-and the UDP port are MediaMTX's own listeners and remain unauthenticated — on a shared network either
-bind MediaMTX to loopback and front it with a proxy, or configure `authInternalUsers` in
-`config/mediamtx.yml`. Treat the token as "keeps honest people out", not as a security boundary.
+SteamOS and an unbounded append there is a way to fill RAM. The WebRTC
+handshake goes through the daemon and needs the token too. RTSP (`:8554`) is MediaMTX's own listener and
+stays open to read; bind it to loopback in `config/mediamtx.yml` if nobody watches with mpv or VLC.
+Treat the token as "keeps honest people out", not as a security boundary.
 
 ## The layer never loads
 
@@ -232,8 +239,8 @@ ls -l /dev/shm/ | grep -i frames     # what the layer is actually writing
 ```
 
 Either restart SteamVR with the current layer installed, or point the daemon at the old name with
-`--shm /dev/shm/vrstream_frames`. The env vars follow the same rule: `STREAMFRAME_CAP*` wins,
-`VRSTREAM_CAP*` still works.
+`--shm /dev/shm/vrstream_frames`. The switch itself has to match the manifest: the current one waits for
+`STREAMFRAME_CAP=1`. The other settings (`_W`, `_FPS`, `_SHM`, `_MAX`) still work under the old name.
 
 ## Encoder pegs the CPU
 
@@ -256,7 +263,7 @@ actually mapped into the compositor before you look anywhere else:
 ```bash
 ls -l /dev/shm/ | grep -i frames                                  # no ring at all?
 p=$(pgrep -f vrcompositor | head -1); grep -c libvrcap /proc/$p/maps   # 0 means it was never loaded
-python3 -c 'import json,os;d=json.load(open(os.path.expanduser("~/.local/share/vulkan/implicit_layer.d/vrcap.json")));print(d["layer"]["library_path"], os.path.exists(d["layer"]["library_path"]))'
+python3 -c 'import json,os;d=json.load(open(os.path.expanduser("~/.local/share/vulkan/implicit_layer.d/streamframe.json")));print(d["layer"]["library_path"], os.path.exists(d["layer"]["library_path"]))'
 ```
 
 Fix the path (or rebuild into it), then `systemctl --user restart steamvr.service` — the compositor only

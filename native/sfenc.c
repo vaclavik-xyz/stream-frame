@@ -1,0 +1,723 @@
+// sfenc — capture ring in, H.264 out, on the headset's own video encoder.
+//
+// ffmpeg cannot drive this encoder (h264_v4l2m2m crashes on the iris driver), and its software path
+// costs more than one CPU core that a game would rather have. This program does the same three steps
+// with a fraction of the work: unwrap the eye through a lookup table, hand the frame to the V4L2
+// encoder, send the result.
+//
+//   out 1: RTP to 127.0.0.1:<port>   the live path, forwarded to MediaMTX by the daemon
+//   out 2: FLV on stdout             a copy for the muxer (HLS, recordings); dropped when it lags
+//
+// The ring is opened read-only and nothing is ever locked: whatever happens here, the compositor
+// cannot notice.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <getopt.h>
+#include <linux/videodev2.h>
+#include <math.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+#include <arm_neon.h>
+#define SIMD 1
+#endif
+
+#define RING_HDR 64
+#define RING_SLOTS 3
+#define SLOT_HDR 16
+#define NBUF 4
+#define RTP_PAYLOAD 1188              // 1200 on the wire: fits through a tunnel as well
+#define PT 96
+
+static volatile sig_atomic_t g_stop;
+static void on_signal(int s) { (void)s; g_stop = 1; }
+
+static void die(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    fputs("sfenc: ", stderr);
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+    exit(1);
+}
+
+static double now_mono(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+static double now_wall(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+// ------------------------------------------------------------------------------------- ring
+
+typedef struct {
+    const char *path;
+    const uint8_t *map;
+    size_t size;
+    ino_t inode;
+    uint32_t w, h, slot;
+} Ring;
+
+static void ring_close(Ring *r) {
+    if (r->map) munmap((void *)r->map, r->size);
+    r->map = NULL;
+}
+
+static int ring_open(Ring *r) {
+    int fd = open(r->path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat st;
+    uint32_t head[3];
+    if (fstat(fd, &st) || pread(fd, head, sizeof head, 0) != sizeof head) { close(fd); return 0; }
+    size_t need = RING_HDR + (size_t)RING_SLOTS * head[2];
+    if (!head[0] || !head[1] || head[2] < SLOT_HDR + (uint64_t)head[0] * head[1] * 4 ||
+        (size_t)st.st_size < need) { close(fd); return 0; }
+    void *p = mmap(NULL, need, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) return 0;
+    ring_close(r);
+    r->map = p; r->size = need; r->inode = st.st_ino;
+    r->w = head[0]; r->h = head[1]; r->slot = head[2];
+    return 1;
+}
+
+static uint64_t ring_seq(const Ring *r, int i) {
+    return __atomic_load_n((const uint64_t *)(r->map + RING_HDR + (size_t)i * r->slot), __ATOMIC_ACQUIRE);
+}
+
+// ------------------------------------------------------------------------- picture geometry
+
+// One entry per output pixel: where the 2x2 source neighbourhood starts and how to weigh it (sum 128).
+typedef struct { uint32_t off; uint8_t w[4]; } Tap;
+
+typedef struct {
+    int x0, sw, sh;                   // region of the captured frame that is read
+    int w, h;                         // output size
+    Tap *luma, *chroma;
+    uint8_t *y;                       // region as luma
+    uint8_t *uv;                      // region as interleaved chroma at half size
+} View;
+
+static void tap_set(Tap *t, double u, double v, int sw, int sh) {
+    // clamp so the neighbourhood always lies inside the plane
+    if (u < 0) u = 0;
+    if (v < 0) v = 0;
+    if (u > sw - 1.001) u = sw - 1.001;
+    if (v > sh - 1.001) v = sh - 1.001;
+    int x = (int)u, y = (int)v;
+    int fx = (int)((u - x) * 128 + .5), fy = (int)((v - y) * 128 + .5);
+    int a = ((128 - fx) * (128 - fy) + 64) >> 7, b = (fx * (128 - fy) + 64) >> 7, c = ((128 - fx) * fy + 64) >> 7;
+    t->off = (uint32_t)(y * sw + x);
+    t->w[0] = (uint8_t)a; t->w[1] = (uint8_t)b; t->w[2] = (uint8_t)c;
+    int d = 128 - a - b - c;
+    if (d < 0) { t->w[0] = (uint8_t)(a + d); d = 0; }
+    t->w[3] = (uint8_t)d;
+}
+
+// Output pixel -> source position, both in pixels. The flat view is the same projection ffmpeg's v360
+// was asked for: a 180 degree fisheye seen through a 110x75 degree window.
+static void project(const char *layout, double px, double py, int w, int h, int sw, int sh,
+                    double *u, double *v) {
+    if (!strncmp(layout, "mono-flat", 9)) {
+        double x = (2 * px / w - 1) * tan(55 * M_PI / 180), y = (2 * py / h - 1) * tan(37.5 * M_PI / 180);
+        double r = hypot(x, y), t = atan(r) / (M_PI / 2);
+        double k = r > 1e-9 ? t / r : 2 / M_PI;
+        *u = (x * k + 1) * sw / 2;
+        *v = (y * k + 1) * sh / 2;
+    } else {
+        *u = px * sw / w;
+        *v = py * sh / h;
+    }
+}
+
+static void view_init(View *g, const char *layout, uint32_t cw, uint32_t ch) {
+    int eye = (int)(cw / 2) & ~1;
+    memset(g, 0, sizeof *g);
+    if (!strcmp(layout, "stereo")) {
+        g->sw = (int)cw & ~1; g->sh = (int)ch & ~1;
+        g->w = g->sw; g->h = g->sh;
+    } else {
+        g->sw = eye;
+        g->sh = eye < (int)ch ? eye : (int)ch & ~1;
+        if (!strcmp(layout, "mono-flat-right")) g->x0 = eye;
+        g->w = 1280; g->h = 720;
+        if (!strcmp(layout, "mono-round")) { g->w = g->sw; g->h = g->sh; }
+        else if (strncmp(layout, "mono-flat", 9)) die("layout %s is not supported", layout);
+    }
+    int cw2 = g->w / 2, ch2 = g->h / 2, sw2 = g->sw / 2, sh2 = g->sh / 2;
+    g->luma = malloc(sizeof(Tap) * (size_t)g->w * g->h);
+    g->chroma = malloc(sizeof(Tap) * (size_t)cw2 * ch2);
+    g->y = malloc((size_t)g->sw * g->sh + 16);
+    g->uv = malloc((size_t)sw2 * sh2 * 2 + 16);
+    if (!g->luma || !g->chroma || !g->y || !g->uv) die("out of memory");
+    double u, v;
+    for (int j = 0; j < g->h; ++j)
+        for (int i = 0; i < g->w; ++i) {
+            project(layout, i + .5, j + .5, g->w, g->h, g->sw, g->sh, &u, &v);
+            tap_set(&g->luma[j * g->w + i], u - .5, v - .5, g->sw, g->sh);
+        }
+    for (int j = 0; j < ch2; ++j)
+        for (int i = 0; i < cw2; ++i) {
+            project(layout, 2 * i + 1, 2 * j + 1, g->w, g->h, g->sw, g->sh, &u, &v);
+            tap_set(&g->chroma[j * cw2 + i], u / 2 - .5, v / 2 - .5, sw2, sh2);
+        }
+}
+
+// BGRA -> BT.709 limited range. Only this step touches the ring, which keeps the time in which the
+// compositor could overwrite the slot well under a millisecond.
+static void to_planes(const View *g, const uint8_t *bgra, size_t stride) {
+    for (int j = 0; j < g->sh; ++j) {
+        const uint8_t *s = bgra + (size_t)j * stride + (size_t)g->x0 * 4;
+        uint8_t *d = g->y + (size_t)j * g->sw;
+        int i = 0;
+#ifdef SIMD
+        const uint8x16_t k = vreinterpretq_u8_u32(vdupq_n_u32(16 | 157 << 8 | 47 << 16));
+        const uint32x4_t base = vdupq_n_u32(16 * 256 + 128);
+        for (; i + 16 <= g->sw; i += 16) {
+            uint32x4_t a = vdotq_u32(base, vld1q_u8(s + i * 4), k), b = vdotq_u32(base, vld1q_u8(s + i * 4 + 16), k);
+            uint32x4_t c = vdotq_u32(base, vld1q_u8(s + i * 4 + 32), k), e = vdotq_u32(base, vld1q_u8(s + i * 4 + 48), k);
+            uint16x8_t lo = vcombine_u16(vshrn_n_u32(a, 8), vshrn_n_u32(b, 8));
+            uint16x8_t hi = vcombine_u16(vshrn_n_u32(c, 8), vshrn_n_u32(e, 8));
+            vst1q_u8(d + i, vcombine_u8(vmovn_u16(lo), vmovn_u16(hi)));
+        }
+#endif
+        for (; i < g->sw; ++i) {
+            const uint8_t *p = s + i * 4;
+            d[i] = (uint8_t)((16 * p[0] + 157 * p[1] + 47 * p[2] + 16 * 256 + 128) >> 8);
+        }
+    }
+    for (int j = 0; j < g->sh / 2; ++j) {
+        const uint8_t *s0 = bgra + (size_t)(2 * j) * stride + (size_t)g->x0 * 4, *s1 = s0 + stride;
+        uint8_t *d = g->uv + (size_t)j * (g->sw / 2) * 2;
+        int i = 0;
+#ifdef SIMD
+        for (; i + 8 <= g->sw / 2; i += 8) {
+            uint8x16x4_t a = vld4q_u8(s0 + i * 8), b = vld4q_u8(s1 + i * 8);
+            int16x8_t c[3];
+            for (int n = 0; n < 3; ++n)
+                c[n] = vreinterpretq_s16_u16(vrshrq_n_u16(vpaddlq_u8(vrhaddq_u8(a.val[n], b.val[n])), 1));
+            int16x8_t u = vmlaq_n_s16(vmlaq_n_s16(vmulq_n_s16(c[0], 112), c[1], -86), c[2], -26);
+            int16x8_t v = vmlaq_n_s16(vmlaq_n_s16(vmulq_n_s16(c[2], 112), c[1], -102), c[0], -10);
+            uint8x8x2_t out;
+            out.val[0] = vqmovun_s16(vaddq_s16(vrshrq_n_s16(u, 8), vdupq_n_s16(128)));
+            out.val[1] = vqmovun_s16(vaddq_s16(vrshrq_n_s16(v, 8), vdupq_n_s16(128)));
+            vst2_u8(d + i * 2, out);
+        }
+#endif
+        for (; i < g->sw / 2; ++i) {
+            const uint8_t *p = s0 + i * 8, *q = s1 + i * 8;
+            int b = (p[0] + p[4] + q[0] + q[4] + 2) >> 2, gr = (p[1] + p[5] + q[1] + q[5] + 2) >> 2;
+            int r = (p[2] + p[6] + q[2] + q[6] + 2) >> 2;
+            d[i * 2] = (uint8_t)(((112 * b - 86 * gr - 26 * r + 128) >> 8) + 128);
+            d[i * 2 + 1] = (uint8_t)(((112 * r - 102 * gr - 10 * b + 128) >> 8) + 128);
+        }
+    }
+}
+
+static void remap(const View *g, uint8_t *dst, size_t stride, size_t uv_offset) {
+    const int sw = g->sw, sw2 = g->sw / 2;
+    for (int j = 0; j < g->h; ++j) {
+        const Tap *t = g->luma + (size_t)j * g->w;
+        uint8_t *d = dst + (size_t)j * stride;
+        int i = 0;
+#ifdef SIMD
+        for (; i + 8 <= g->w; i += 8, t += 8) {
+            uint16_t px[16];
+            for (int n = 0; n < 8; ++n) {
+                memcpy(&px[2 * n], g->y + t[n].off, 2);
+                memcpy(&px[2 * n + 1], g->y + t[n].off + sw, 2);
+            }
+            uint32x4x2_t a = vld2q_u32((const uint32_t *)t), b = vld2q_u32((const uint32_t *)(t + 4));
+            const uint8x16_t p0 = vreinterpretq_u8_u16(vld1q_u16(px)), p1 = vreinterpretq_u8_u16(vld1q_u16(px + 8));
+            uint32x4_t r0 = vdotq_u32(vdupq_n_u32(64), p0, vreinterpretq_u8_u32(a.val[1]));
+            uint32x4_t r1 = vdotq_u32(vdupq_n_u32(64), p1, vreinterpretq_u8_u32(b.val[1]));
+            vst1_u8(d + i, vmovn_u16(vcombine_u16(vshrn_n_u32(r0, 7), vshrn_n_u32(r1, 7))));
+        }
+#endif
+        for (; i < g->w; ++i, ++t) {
+            const uint8_t *p = g->y + t->off, *q = p + sw;
+            d[i] = (uint8_t)((p[0] * t->w[0] + p[1] * t->w[1] + q[0] * t->w[2] + q[1] * t->w[3] + 64) >> 7);
+        }
+    }
+    const Tap *t = g->chroma;
+    for (int j = 0; j < g->h / 2; ++j) {
+        uint8_t *d = dst + uv_offset + (size_t)j * stride;
+        for (int i = 0; i < g->w / 2; ++i, ++t) {
+            const uint8_t *p = g->uv + (size_t)t->off * 2, *q = p + sw2 * 2;
+            const uint8_t *w = t->w;
+            d[i * 2] = (uint8_t)((p[0] * w[0] + p[2] * w[1] + q[0] * w[2] + q[2] * w[3] + 64) >> 7);
+            d[i * 2 + 1] = (uint8_t)((p[1] * w[0] + p[3] * w[1] + q[1] * w[2] + q[3] * w[3] + 64) >> 7);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------- V4L2 encoder
+
+typedef struct { uint8_t *p; size_t len; } Buf;
+typedef struct {
+    int fd;
+    Buf in[NBUF], out[NBUF];
+    int nin, nout;
+    size_t stride, uv_offset, frame_size;
+    int free_in[NBUF], nfree;
+} Codec;
+
+static int xioctl(int fd, unsigned long req, void *arg) {
+    int r;
+    do r = ioctl(fd, req, arg); while (r < 0 && errno == EINTR);
+    return r;
+}
+
+static int is_encoder(int fd) {
+    struct v4l2_capability cap;
+    if (xioctl(fd, VIDIOC_QUERYCAP, &cap) || !(cap.device_caps & V4L2_CAP_VIDEO_M2M_MPLANE)) return 0;
+    struct v4l2_fmtdesc f = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE};
+    for (; !xioctl(fd, VIDIOC_ENUM_FMT, &f); f.index++)
+        if (f.pixelformat == V4L2_PIX_FMT_H264) return 1;
+    return 0;
+}
+
+static int open_encoder(const char *wanted) {
+    if (wanted && *wanted) {
+        int fd = open(wanted, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) die("%s: %s", wanted, strerror(errno));
+        if (!is_encoder(fd)) die("%s is not an H.264 encoder", wanted);
+        return fd;
+    }
+    for (int i = 0; i < 64; ++i) {
+        char name[32], card[64] = "", sys[80];
+        // read the name first: opening a camera node just to ask what it is may power it up
+        snprintf(sys, sizeof sys, "/sys/class/video4linux/video%d/name", i);
+        FILE *fh = fopen(sys, "r");
+        if (!fh) continue;
+        if (!fgets(card, sizeof card, fh)) card[0] = 0;
+        fclose(fh);
+        if (!strstr(card, "enc")) continue;
+        snprintf(name, sizeof name, "/dev/video%d", i);
+        int fd = open(name, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        if (is_encoder(fd)) return fd;
+        close(fd);
+    }
+    die("no H.264 encoder found");
+    return -1;
+}
+
+static void set_ctrl(int fd, uint32_t id, int value, const char *name) {
+    struct v4l2_control c = {.id = id, .value = value};
+    if (xioctl(fd, VIDIOC_S_CTRL, &c)) fprintf(stderr, "sfenc: %s not set: %s\n", name, strerror(errno));
+}
+
+static int map_queue(int fd, uint32_t type, Buf *bufs) {
+    struct v4l2_requestbuffers rb = {.count = NBUF, .type = type, .memory = V4L2_MEMORY_MMAP};
+    if (xioctl(fd, VIDIOC_REQBUFS, &rb)) die("REQBUFS: %s", strerror(errno));
+    int n = rb.count < NBUF ? (int)rb.count : NBUF;
+    for (int i = 0; i < n; ++i) {
+        struct v4l2_plane pl = {0};
+        struct v4l2_buffer b = {.index = (uint32_t)i, .type = type, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &pl};
+        if (xioctl(fd, VIDIOC_QUERYBUF, &b)) die("QUERYBUF: %s", strerror(errno));
+        bufs[i].len = pl.length;
+        bufs[i].p = mmap(NULL, pl.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, pl.m.mem_offset);
+        if (bufs[i].p == MAP_FAILED) die("mmap: %s", strerror(errno));
+    }
+    return n;
+}
+
+static void queue_out(Codec *c, int i) {
+    struct v4l2_plane pl = {.length = (uint32_t)c->out[i].len};
+    struct v4l2_buffer b = {.index = (uint32_t)i, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+                            .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &pl};
+    if (xioctl(c->fd, VIDIOC_QBUF, &b)) die("QBUF capture: %s", strerror(errno));
+}
+
+static void codec_open(Codec *c, const char *dev, int w, int h, int fps, int bitrate, int gop) {
+    memset(c, 0, sizeof *c);
+    c->fd = open_encoder(dev);
+    struct v4l2_format f = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE};
+    f.fmt.pix_mp.width = (uint32_t)w; f.fmt.pix_mp.height = (uint32_t)h;
+    f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_H264;
+    f.fmt.pix_mp.num_planes = 1;
+    f.fmt.pix_mp.plane_fmt[0].sizeimage = 2 * 1024 * 1024;
+    if (xioctl(c->fd, VIDIOC_S_FMT, &f)) die("S_FMT H264: %s", strerror(errno));
+    memset(&f, 0, sizeof f);
+    f.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    f.fmt.pix_mp.width = (uint32_t)w; f.fmt.pix_mp.height = (uint32_t)h;
+    f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+    f.fmt.pix_mp.num_planes = 1;
+    f.fmt.pix_mp.colorspace = V4L2_COLORSPACE_REC709;
+    f.fmt.pix_mp.ycbcr_enc = V4L2_YCBCR_ENC_709;
+    f.fmt.pix_mp.quantization = V4L2_QUANTIZATION_LIM_RANGE;
+    f.fmt.pix_mp.xfer_func = V4L2_XFER_FUNC_709;
+    if (xioctl(c->fd, VIDIOC_S_FMT, &f)) die("S_FMT NV12: %s", strerror(errno));
+    c->stride = f.fmt.pix_mp.plane_fmt[0].bytesperline;
+    c->uv_offset = c->stride * f.fmt.pix_mp.height;      // the driver rounds the height up as well
+    c->frame_size = f.fmt.pix_mp.plane_fmt[0].sizeimage;
+    if (c->stride < (size_t)w || c->uv_offset + c->stride * (size_t)h / 2 > c->frame_size)
+        die("the driver offered a buffer that is too small");
+    struct v4l2_selection sel = {.type = V4L2_BUF_TYPE_VIDEO_OUTPUT, .target = V4L2_SEL_TGT_CROP,
+                                 .r = {0, 0, (uint32_t)w, (uint32_t)h}};
+    if (xioctl(c->fd, VIDIOC_S_SELECTION, &sel)) fprintf(stderr, "sfenc: crop not set: %s\n", strerror(errno));
+    for (int q = 0; q < 2; ++q) {
+        struct v4l2_streamparm p = {.type = q ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE : V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE};
+        // the union member is the same shape for both directions
+        p.parm.output.timeperframe.numerator = 1;
+        p.parm.output.timeperframe.denominator = (uint32_t)fps;
+        if (q) { p.parm.capture.timeperframe.numerator = 1; p.parm.capture.timeperframe.denominator = (uint32_t)fps; }
+        xioctl(c->fd, VIDIOC_S_PARM, &p);
+    }
+    set_ctrl(c->fd, V4L2_CID_MPEG_VIDEO_B_FRAMES, 0, "b-frames");
+    set_ctrl(c->fd, V4L2_CID_MPEG_VIDEO_BITRATE_MODE, V4L2_MPEG_VIDEO_BITRATE_MODE_CBR, "bitrate mode");
+    set_ctrl(c->fd, V4L2_CID_MPEG_VIDEO_BITRATE, bitrate, "bitrate");
+    set_ctrl(c->fd, V4L2_CID_MPEG_VIDEO_BITRATE_PEAK, bitrate, "peak bitrate");
+    set_ctrl(c->fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE, gop, "gop");
+    set_ctrl(c->fd, V4L2_CID_MPEG_VIDEO_H264_PROFILE, V4L2_MPEG_VIDEO_H264_PROFILE_HIGH, "profile");
+    set_ctrl(c->fd, V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_MPEG_VIDEO_H264_LEVEL_4_2, "level");
+    set_ctrl(c->fd, V4L2_CID_MPEG_VIDEO_HEADER_MODE, V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME, "header mode");
+    // a viewer can join at any keyframe, so each one has to bring its headers along
+    set_ctrl(c->fd, V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 1, "headers on every keyframe");
+    c->nin = map_queue(c->fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, c->in);
+    c->nout = map_queue(c->fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, c->out);
+    for (int i = 0; i < c->nout; ++i) queue_out(c, i);
+    for (int i = 0; i < c->nin; ++i) c->free_in[c->nfree++] = i;
+    int t = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    if (xioctl(c->fd, VIDIOC_STREAMON, &t)) die("STREAMON in: %s", strerror(errno));
+    t = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    if (xioctl(c->fd, VIDIOC_STREAMON, &t)) die("STREAMON out: %s", strerror(errno));
+}
+
+// ------------------------------------------------------------------------------ RTP output
+
+typedef struct { int fd; struct sockaddr_in to; uint16_t seq; uint32_t ssrc; } Rtp;
+
+static void rtp_packet(Rtp *r, uint32_t ts, int marker, const uint8_t *pre, size_t npre, const uint8_t *d, size_t n) {
+    uint8_t h[12] = {0x80, (uint8_t)(PT | (marker ? 0x80 : 0)), (uint8_t)(r->seq >> 8), (uint8_t)r->seq,
+                     (uint8_t)(ts >> 24), (uint8_t)(ts >> 16), (uint8_t)(ts >> 8), (uint8_t)ts,
+                     (uint8_t)(r->ssrc >> 24), (uint8_t)(r->ssrc >> 16), (uint8_t)(r->ssrc >> 8), (uint8_t)r->ssrc};
+    r->seq++;
+    struct iovec v[3] = {{h, 12}, {(void *)pre, npre}, {(void *)d, n}};
+    struct msghdr m = {.msg_name = &r->to, .msg_namelen = sizeof r->to, .msg_iov = v, .msg_iovlen = 3};
+    (void)!sendmsg(r->fd, &m, 0);          // nobody listening is not our problem
+}
+
+static void rtp_nal(Rtp *r, uint32_t ts, const uint8_t *nal, size_t n, int last) {
+    if (n <= RTP_PAYLOAD) { rtp_packet(r, ts, last, NULL, 0, nal, n); return; }
+    uint8_t fu[2] = {(uint8_t)((nal[0] & 0xe0) | 28), 0};
+    size_t pos = 1;
+    while (pos < n) {
+        size_t take = n - pos < RTP_PAYLOAD - 2 ? n - pos : RTP_PAYLOAD - 2;
+        int end = pos + take == n;
+        fu[1] = (uint8_t)((nal[0] & 0x1f) | (pos == 1 ? 0x80 : 0) | (end ? 0x40 : 0));
+        rtp_packet(r, ts, last && end, fu, 2, nal + pos, take);
+        pos += take;
+    }
+}
+
+// ---------------------------------------------------------------- FLV copy for the muxer
+
+// A thread and a bounded queue, because the muxer reads when it likes and a full pipe must not hold
+// up the live packets. When it falls behind, whole groups are dropped and it resumes at a keyframe.
+typedef struct Node { struct Node *next; size_t len; uint8_t data[]; } Node;
+static struct {
+    pthread_mutex_t mu; pthread_cond_t cv;
+    Node *head, *tail; size_t bytes; int closing, dead, skipping, sent_header;
+} g_flv = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+
+static void *flv_writer(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_flv.mu);
+        while (!g_flv.head && !g_flv.closing) pthread_cond_wait(&g_flv.cv, &g_flv.mu);
+        Node *n = g_flv.head;
+        if (!n) { pthread_mutex_unlock(&g_flv.mu); return NULL; }
+        g_flv.head = n->next;
+        if (!g_flv.head) g_flv.tail = NULL;
+        g_flv.bytes -= n->len;
+        pthread_mutex_unlock(&g_flv.mu);
+        for (size_t at = 0; at < n->len && !g_flv.dead;) {
+            ssize_t w = write(STDOUT_FILENO, n->data + at, n->len - at);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) { g_flv.dead = 1; break; }
+            at += (size_t)w;
+        }
+        free(n);
+    }
+}
+
+static Node *flv_tag(uint32_t ms, int key, int type, size_t body) {
+    Node *n = malloc(sizeof *n + 11 + 5 + body + 4);
+    if (!n) return NULL;
+    size_t size = 5 + body;
+    n->next = NULL; n->len = 11 + size + 4;
+    uint8_t *p = n->data;
+    uint8_t h[16] = {9, (uint8_t)(size >> 16), (uint8_t)(size >> 8), (uint8_t)size,
+                     (uint8_t)(ms >> 16), (uint8_t)(ms >> 8), (uint8_t)ms, (uint8_t)(ms >> 24), 0, 0, 0,
+                     (uint8_t)(key ? 0x17 : 0x27), (uint8_t)type, 0, 0, 0};
+    memcpy(p, h, 16);
+    uint32_t back = (uint32_t)(11 + size);
+    uint8_t t[4] = {(uint8_t)(back >> 24), (uint8_t)(back >> 16), (uint8_t)(back >> 8), (uint8_t)back};
+    memcpy(p + 16 + body, t, 4);
+    return n;
+}
+
+static void flv_push(Node *n) {
+    pthread_mutex_lock(&g_flv.mu);
+    if (g_flv.tail) g_flv.tail->next = n; else g_flv.head = n;
+    g_flv.tail = n;
+    g_flv.bytes += n->len;
+    pthread_cond_signal(&g_flv.cv);
+    pthread_mutex_unlock(&g_flv.mu);
+}
+
+typedef struct { const uint8_t *p; size_t n; } Nal;
+
+static int split_nals(const uint8_t *d, size_t n, Nal *out, int max) {
+    int count = 0;
+    size_t i = 0, start = 0;
+    int open = 0;
+    while (i + 3 <= n) {
+        if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1) {
+            if (open && count < max) {
+                size_t end = i;
+                while (end > start && d[end - 1] == 0) end--;       // zeros before a start code are padding
+                if (end > start) out[count++] = (Nal){d + start, end - start};
+            }
+            start = i + 3; open = 1; i += 3;
+        } else i++;
+    }
+    if (open && count < max && n > start) out[count++] = (Nal){d + start, n - start};
+    return count;
+}
+
+static void flv_frame(const Nal *nals, int count, uint32_t ms, int key) {
+    if (g_flv.dead) return;
+    pthread_mutex_lock(&g_flv.mu);
+    size_t backlog = g_flv.bytes;
+    pthread_mutex_unlock(&g_flv.mu);
+    if (backlog > 8u * 1024 * 1024) g_flv.skipping = 1;
+    if (g_flv.skipping && !(key && backlog < 1024 * 1024)) return;
+    g_flv.skipping = 0;
+    if (!g_flv.sent_header) {
+        const Nal *sps = NULL, *pps = NULL;
+        for (int i = 0; i < count; ++i) {
+            if ((nals[i].p[0] & 31) == 7) sps = &nals[i];
+            if ((nals[i].p[0] & 31) == 8) pps = &nals[i];
+        }
+        if (!sps || !pps || sps->n < 4) return;
+        static const uint8_t head[13] = {'F', 'L', 'V', 1, 1, 0, 0, 0, 9, 0, 0, 0, 0};
+        Node *h = malloc(sizeof *h + sizeof head);
+        size_t body = 6 + 2 + sps->n + 1 + 2 + pps->n;
+        Node *c = flv_tag(ms, 1, 0, body);
+        if (!h || !c) { free(h); free(c); return; }
+        h->next = NULL; h->len = sizeof head;
+        memcpy(h->data, head, sizeof head);
+        uint8_t *p = c->data + 16;
+        *p++ = 1; *p++ = sps->p[1]; *p++ = sps->p[2]; *p++ = sps->p[3]; *p++ = 0xff; *p++ = 0xe1;
+        *p++ = (uint8_t)(sps->n >> 8); *p++ = (uint8_t)sps->n; memcpy(p, sps->p, sps->n); p += sps->n;
+        *p++ = 1; *p++ = (uint8_t)(pps->n >> 8); *p++ = (uint8_t)pps->n; memcpy(p, pps->p, pps->n);
+        flv_push(h);
+        flv_push(c);
+        g_flv.sent_header = 1;
+    }
+    size_t body = 0;
+    for (int i = 0; i < count; ++i) body += 4 + nals[i].n;
+    Node *t = flv_tag(ms, key, 1, body);
+    if (!t) return;
+    uint8_t *p = t->data + 16;
+    for (int i = 0; i < count; ++i) {
+        uint32_t n = (uint32_t)nals[i].n;
+        *p++ = (uint8_t)(n >> 24); *p++ = (uint8_t)(n >> 16); *p++ = (uint8_t)(n >> 8); *p++ = (uint8_t)n;
+        memcpy(p, nals[i].p, n); p += n;
+    }
+    flv_push(t);
+}
+
+// -------------------------------------------------------------------------------------- main
+
+static void write_stats(const char *path, unsigned long frames, double fps, double encode, double convert) {
+    char tmp[512];
+    if (!path || !*path || snprintf(tmp, sizeof tmp, "%s.new", path) >= (int)sizeof tmp) return;
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "frame=%lu\nfps=%.1f\nencode_ms=%.1f\nconvert_ms=%.1f\n", frames, fps, encode, convert);
+    fclose(f);
+    if (rename(tmp, path)) unlink(tmp);
+}
+
+int main(int argc, char **argv) {
+    Ring ring = {.path = "/dev/shm/streamframe_frames"};
+    const char *layout = "mono-flat", *device = "", *stats = "";
+    int fps = 60, bitrate = 10000000, port = 0, probe = 0;
+    double epoch = 0;
+    static const struct option opts[] = {
+        {"shm", 1, 0, 's'}, {"layout", 1, 0, 'l'}, {"device", 1, 0, 'd'}, {"stats", 1, 0, 't'},
+        {"fps", 1, 0, 'f'}, {"bitrate", 1, 0, 'b'}, {"rtp", 1, 0, 'p'}, {"epoch", 1, 0, 'e'},
+        {"probe", 0, 0, 'q'}, {0, 0, 0, 0}};
+    for (int c; (c = getopt_long(argc, argv, "", opts, NULL)) != -1;) switch (c) {
+        case 's': ring.path = optarg; break;
+        case 'l': layout = optarg; break;
+        case 'd': device = optarg; break;
+        case 't': stats = optarg; break;
+        case 'f': fps = atoi(optarg); break;
+        case 'b': bitrate = atoi(optarg); break;
+        case 'p': port = atoi(optarg); break;
+        case 'e': epoch = atof(optarg); break;
+        case 'q': probe = 1; break;
+        default: return 2;
+    }
+    if (probe) { close(open_encoder(device)); return 0; }     // "is there an encoder I may use?"
+    if (fps < 1 || fps > 240 || bitrate < 100000) die("bad fps or bitrate");
+
+    struct sigaction sa = {.sa_handler = on_signal};
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+
+    if (!ring_open(&ring)) die("no frames at %s", ring.path);
+    const uint32_t cw = ring.w, ch = ring.h;
+    View view;
+    view_init(&view, layout, cw, ch);
+    Codec codec;
+    // keyframes are asked for by the clock below; the encoder's own count is only a safety net
+    codec_open(&codec, device, view.w, view.h, fps, bitrate, fps * 4);
+    Rtp rtp = {.fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), .ssrc = (uint32_t)getpid() * 2654435761u,
+               .to = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)}};
+    rtp.to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (epoch <= 0) epoch = now_wall();
+    pthread_t flv;
+    if (pthread_create(&flv, NULL, flv_writer, NULL)) die("no thread");
+
+    uint64_t last = 0;
+    double due = 0, last_write = 0, last_key = 0, t_stat = now_mono(), t_ring = t_stat, last_out = t_stat;
+    double sum_encode = 0, sum_convert = 0;
+    unsigned long frames = 0, window = 0;
+    int in_flight = 0, rc = 0;
+
+    while (!g_stop) {
+        double t = now_mono();
+        if (t - t_ring > 1) {
+            t_ring = t;
+            struct stat st;
+            if (stat(ring.path, &st) || st.st_ino != ring.inode) {          // the compositor restarted
+                if (ring_open(&ring)) {
+                    if (ring.w != cw || ring.h != ch) break;                // new size: the daemon starts us again
+                    last = 0;
+                }
+            }
+        }
+        // take back finished input buffers
+        struct v4l2_plane pl = {0};
+        struct v4l2_buffer b = {.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &pl};
+        while (!xioctl(codec.fd, VIDIOC_DQBUF, &b)) codec.free_in[codec.nfree++] = (int)b.index;
+
+        // newest frame, if one is due and there is somewhere to put it
+        if (codec.nfree && t >= due) {
+            uint64_t best = last;
+            int slot = -1;
+            for (int i = 0; i < RING_SLOTS; ++i) {
+                uint64_t s = ring_seq(&ring, i);
+                if (s > best) { best = s; slot = i; }
+            }
+            int fresh = 0;
+            if (slot >= 0) {
+                const uint8_t *px = ring.map + RING_HDR + (size_t)slot * ring.slot + SLOT_HDR;
+                to_planes(&view, px, (size_t)ring.w * 4);
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                fresh = ring_seq(&ring, slot) == best;                      // overwritten meanwhile: try again
+            }
+            if (fresh) {
+                last = best;
+                // a running deadline: 80 frames in and 60 wanted averages 60, not 40
+                due = due + 1.0 / fps > t - 1.0 / fps ? due + 1.0 / fps : t - 1.0 / fps;
+            }
+            if (fresh || (last && t - last_write > 0.1)) {                  // a still picture keeps players alive
+                int i = codec.free_in[--codec.nfree];
+                remap(&view, codec.in[i].p, codec.stride, codec.uv_offset);
+                double wall = now_wall() - (now_mono() - t) - epoch;
+                struct v4l2_plane ip = {.bytesused = (uint32_t)codec.frame_size, .length = (uint32_t)codec.in[i].len};
+                struct v4l2_buffer q = {.index = (uint32_t)i, .type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+                                        .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &ip};
+                if (wall < 0) wall = 0;
+                // twice a second whatever the frame rate, so segments keep their length and a viewer
+                // who joins while the picture stands still does not wait
+                if (t - last_key >= 0.5 - 0.5 / fps) {
+                    struct v4l2_control k = {.id = V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, .value = 1};
+                    xioctl(codec.fd, VIDIOC_S_CTRL, &k);
+                    last_key = t;
+                }
+                q.timestamp.tv_sec = (time_t)wall;
+                q.timestamp.tv_usec = (suseconds_t)((wall - (double)q.timestamp.tv_sec) * 1e6);
+                if (xioctl(codec.fd, VIDIOC_QBUF, &q)) { fprintf(stderr, "sfenc: QBUF: %s\n", strerror(errno)); rc = 1; break; }
+                sum_convert += now_mono() - t;
+                last_write = t;
+                if (!in_flight++) last_out = t;
+            }
+        }
+
+        struct pollfd pf = {.fd = codec.fd, .events = POLLIN};
+        poll(&pf, 1, 1);                                                    // also the pace of looking at the ring
+        for (;;) {
+            struct v4l2_plane op = {0};
+            struct v4l2_buffer o = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, .memory = V4L2_MEMORY_MMAP, .length = 1, .m.planes = &op};
+            if (xioctl(codec.fd, VIDIOC_DQBUF, &o)) {
+                if (errno != EAGAIN) { fprintf(stderr, "sfenc: DQBUF: %s\n", strerror(errno)); rc = 1; g_stop = 1; }
+                break;
+            }
+            if (op.bytesused > op.data_offset && !(o.flags & V4L2_BUF_FLAG_ERROR)) {
+                Nal nals[64];
+                int n = split_nals(codec.out[o.index].p + op.data_offset, op.bytesused - op.data_offset, nals, 64);
+                double at = (double)o.timestamp.tv_sec + (double)o.timestamp.tv_usec / 1e6;
+                int key = 0;
+                for (int i = 0; i < n; ++i) key |= (nals[i].p[0] & 31) == 5;
+                if (port) for (int i = 0; i < n; ++i)
+                    rtp_nal(&rtp, (uint32_t)(uint64_t)(at * 90000), nals[i].p, nals[i].n, i == n - 1);
+                flv_frame(nals, n, (uint32_t)(at * 1000), key);
+                last_out = now_mono();
+                sum_encode += (now_wall() - epoch) - at;
+                frames++; window++;
+                if (in_flight) in_flight--;
+            }
+            queue_out(&codec, (int)o.index);
+        }
+        t = now_mono();
+        if (in_flight && t - last_out > 3) { fprintf(stderr, "sfenc: the encoder stopped answering\n"); rc = 1; break; }
+        if (t - t_stat >= 1) {
+            write_stats(stats, frames, (double)window / (t - t_stat), window ? sum_encode / (double)window * 1000 : 0,
+                        window ? sum_convert / (double)window * 1000 : 0);
+            t_stat = t; window = 0; sum_encode = sum_convert = 0;
+        }
+    }
+    int ty = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    xioctl(codec.fd, VIDIOC_STREAMOFF, &ty);
+    ty = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    xioctl(codec.fd, VIDIOC_STREAMOFF, &ty);
+    close(codec.fd);
+    pthread_mutex_lock(&g_flv.mu);
+    g_flv.closing = 1;
+    pthread_cond_signal(&g_flv.cv);
+    pthread_mutex_unlock(&g_flv.mu);
+    struct timespec limit;
+    clock_gettime(CLOCK_REALTIME, &limit);
+    limit.tv_sec += 1;
+    pthread_timedjoin_np(flv, NULL, &limit);                                // a stuck muxer must not keep us
+    return rc;
+}

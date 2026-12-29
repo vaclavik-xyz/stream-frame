@@ -53,6 +53,9 @@ Environment=STREAMFRAME_CAP_FPS=60      # cap on captured frames
 Environment=STREAMFRAME_CAP_SHM=/streamframe_frames
 ```
 
+`STREAMFRAME_CAP=1` is what the Vulkan loader looks for before it loads the layer at all. A drop-in that
+only sets the old `VRSTREAM_CAP=1` works with the old manifest, not with the one installed now.
+
 `scripts/capture-off.sh` flips `STREAMFRAME_CAP_OFF=1` and stops the streamer without touching a running
 VR session. `DISABLE_GAMESCOPE_WSI=1` is sometimes needed in the same drop-in when gamescope and the
 layer fight over presentation — add it only if you see a black capture.
@@ -65,7 +68,8 @@ python3 server/streamframe.py --help
 ```
 
 Useful flags: `--rtsp-url ''` (HLS only), `--token <secret>` (require a token on every route except
-`/healthz`), `--webrtc-url http://<host>:8889/vr` (shows a "low latency" button in the player),
+`/healthz`), `--encoder x264` (never use the video chip), `--allow-host <name>` (when the page is opened
+under a name of your own, e.g. behind a reverse proxy), `--webrtc-url` (MediaMTX on another machine),
 `--hls-time`, `--hls-window`, `--idle`, `--vf` (raw ffmpeg filter chain), `-v`.
 
 ## Verify
@@ -126,5 +130,5 @@ systemctl --user daemon-reload && systemctl --user restart streamframe.service
 long as the default is the right one. When the headset moves the default elsewhere, pin it instead:
 `Environment=STREAMFRAME_AUDIO=<sink>.monitor`. For a manual run the same value works as `--audio`.
 
-Audio is AAC 128 kb/s stereo in both paths: HLS and RTSP (VLC/mpv) play it, the browser WebRTC path does
-not — browsers do not accept AAC over WHEP, so use HLS there.
+HLS and recordings carry AAC, WebRTC and RTSP carry Opus. A sound device that fails costs the sound, not
+the picture: the daemon goes on without it and tries again after a minute, then at growing intervals.

@@ -7,9 +7,9 @@
 #
 # Two routes, same picture — one ffmpeg encodes once and tees the same H.264 stream to both:
 #
-#   browser  Game Mode, stays in Game Mode. Steam's own browser opens the player page over
-#            HLS. No session switch, but HLS costs ~4-6 s of latency and the CEF process
-#            burns about three times the CPU of mpv.
+#   browser  Game Mode, stays in Game Mode. Steam's own browser opens the player page, which
+#            plays live video when that browser can and HLS (~3 s late) when it cannot. The CEF
+#            process burns about three times the CPU of mpv.
 #   mpv      desktop session, RTSP. Under a second of latency and hardware decoding, at the
 #            price of leaving Game Mode.
 #
@@ -148,7 +148,7 @@ cmd_status() {
     if player_running; then
         echo "route: mpv (rtsp)"
     elif browser_reading "$host"; then
-        echo "route: browser (hls)"
+        echo "route: browser"
     else
         echo "route: idle"
     fi

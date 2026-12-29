@@ -14,16 +14,16 @@ to the headset exactly as before, and a Vulkan layer copies what it was going to
                                                 │  newest frame, no queue, no backpressure
                                                 ▼
                                  ┌──────────────────────────────┐
-                                 │ streamframe (python, no deps) │
-                                 │  ffmpeg: bgra → x264 → tee   │
-                                 └───────┬──────────────┬───────┘
-                                         │ HLS          │ RTSP (tcp, 127.0.0.1)
-                                         ▼              ▼
-                              /tmp/streamframe-hls      mediamtx :8554
-                                    │                    │
-                              HTTP :8101           WebRTC :8889 ──▶ browser (WHEP)
-                                    │                    │
-                              phone / AirPlay      mpv / VLC / Deck  (<1 s)
+                                 │ sfenc (video chip) or ffmpeg │──── H.264 copy ───┐
+                                 └───────────────┬──────────────┘                   ▼
+                                             RTP │                    ffmpeg muxer + sound (pulse)
+                                                 ▼                       │ Opus RTP      │ HLS, MP4
+                                     streamframe: rtsp_push ◀────────────┘               ▼
+                                                 │ RTSP (loopback)              /tmp/streamframe-hls
+                                                 ▼                                       │
+                                            MediaMTX ──▶ WebRTC :8189, RTSP :8554   HTTP :8101
+                                                 ▲                                       │
+                                                 └── handshake via HTTP :8101/whep ── browser
 ```
 
 ## The ring buffer (the only contract between C and Python)
@@ -66,7 +66,7 @@ Roughly 1.5 % of compositor frame time at 1440×1440.
   nothing to install. Half the per-eye resolution (960×1080), already flat, and it exists only while
   SteamVR runs.
 
-The daemon behaves the same in both modes (on demand, supervised, idle stop, tee to HLS + RTSP); only the
+The daemon behaves the same in both modes (on demand, supervised, idle stop, HLS and WebRTC); only the
 `fps` metric comes from a different place — sampled from the ring, or read from ffmpeg's `-progress` file.
 
 ## Gaze (optional, orthogonal to the source)
@@ -80,33 +80,33 @@ inode rather than holding an unlinked mapping.
 
 ## Encoder
 
-`ffmpeg` is fed raw BGRA on stdin at a fixed 60 fps: the newest ring frame is re-sent if the compositor
-produced nothing new, which keeps HLS timing regular without inventing motion (VR present rate is
-typically 60–90 Hz; re-sending is invisible at that rate).
+Two processes, one encode:
 
-Two outputs come from a **single** encode through the `tee` muxer:
+1. **Video.** `bin/sfenc` where the machine has a V4L2 H.264 encoder it can use, ffmpeg with x264
+   everywhere else. It sends RTP to a loopback port and a copy of the same H.264 to the second process.
+   It knows nothing about sound or files, so nothing about them can delay it.
+2. **Muxer.** ffmpeg with `-c:v copy`: adds the sound, writes HLS and the optional MP4 chunks, and sends
+   Opus to a second loopback port.
 
-* `-f hls` — 2 s segments, 8-segment window, independent segments, no endlist: a viewer can join
-  mid-stream and a 16 s hiccup does not kill the playlist.
-* `-f rtsp` — pushed to MediaMTX on loopback, which re-serves it as RTSP and WebRTC.
-* `-f segment` (only with `--record`) — MP4 chunks of `--record-time` seconds. Fragmented MP4 would
-  survive a hard kill, but the `movflags` do not survive the segment muxer (the files come out
-  undecodable), so plain MP4 it is: a chunk is playable once closed, and a power cut costs one chunk.
-  Same `onfail=ignore` rule: a full disk must not stop the stream.
+`server/rtsp_push.py` forwards both ports to MediaMTX as one RTSP session. It outlives the encoder and
+MediaMTX alike, and joins the RTP of consecutive encoder processes into one stream.
 
-With `--audio`, a second input (`-f pulse -i <sink>.monitor`) is encoded as one AAC track and mapped into
-both slaves by the same `tee`, so the extra cost is ~1 % of a core, not a second encoder. AAC over RTSP is
-fine for mpv/VLC; browsers refuse AAC in WebRTC, which is why the page falls back to HLS when sound matters.
+Why not one ffmpeg with `-f tee`, as it used to be: a muxer with picture and sound holds each video packet
+until the sound next to it has arrived. The options that should limit that did not (measured), and a slow
+reader on one output held up the others.
 
-`onfail=ignore` on the RTSP branch is deliberate: MediaMTX being down or restarting must never take HLS
-with it. One encoder is ~1.2 cores at 720p60; a second one would double that, which is why recording is a
-third branch of the same encode rather than a second ffmpeg.
+**Time.** Frames are stamped with the clock when they are picked up, never numbered. Numbering them at a
+nominal 60 fps while 55 arrived made the video clock slow, and browsers hide a slow clock by delaying
+everything. Sound counts from the same epoch. Keyframes are forced twice a second by the clock, so
+segments keep their length while the picture stands still (ten repeated frames a second).
 
-ffmpeg is spawned through `nice -n 10`: on the headset the same two-to-four cores have to run the game,
-and an encoder that keeps its priority steals frames from the thing being recorded. `--threads` caps x264
-when the game needs the cores back. If the ring is delivering full-rate frames but the encoder cannot keep
-up, the watchdog lowers the bitrate by 30 % (twice at most) and restarts the encoder — measured only in
-ring mode, because in `v4l2:` mode a slow source is indistinguishable from a slow encoder.
+**sfenc** reads the ring read-only, converts the eye to NV12 through a lookup table with the same projection
+as ffmpeg's `v360`, and drives the encoder through V4L2 (`h264_v4l2m2m` in ffmpeg 8.0.1 crashes on the iris
+driver). From picking a frame up to its last packet: about 5 ms. If it exits with an error within ten
+seconds, the daemon uses x264 until it is restarted.
+
+Everything runs at `nice 10`, so a game wins every race for the CPU. When x264 cannot keep up, the
+watchdog lowers the bitrate by 30 %, twice at most.
 
 ## Picture age (the truth about "is it live")
 
@@ -129,24 +129,13 @@ of about one `hls_time`, and labelled `source: "segment"` so nobody mistakes it 
 * **Wake from RTSP.** MediaMTX `runOnDemand` pings `/wake` (unauthenticated, unlike `/status`) when a
   player connects to `rtsp://…/vr`, so a Deck with no browser open still gets a stream in a couple of
   seconds, token or no token.
-* **Recovery hooks.** Two failures are invisible without an explicit check, so the watchdog checks them
-  every 5 s: a compositor restart replaces the ring inode (reopen it), and a MediaMTX restart kills the
-  tee's RTSP branch for good (`ready: false` → re-run the encoder, give up to HLS-only after 3 tries).
+* **Recovery hooks.** A compositor restart replaces the ring inode: whoever reads the ring notices and
+  reopens it, or starts over if the size changed. A muxer that dies ends the session and both processes
+  start again. If it died of its sound input, the picture goes on without it; the source is tried
+  on the side after a minute, then at growing intervals, and the encoder restarts once when it works.
 * **One daemon per machine.** A lock file prevents two instances from fighting over the same playlist;
   SIGTERM stops ffmpeg first and only then the HTTP server, off the `serve_forever()` thread.
 
-## Latency budget
+## Latency
 
-Measured on a Steam Frame with a clock burned into the source frame (cold start on both paths):
-
-| stage | HLS | RTSP/WebRTC |
-|---|---|---|
-| capture → ring | ~16 ms | ~16 ms |
-| x264 ultrafast, 720p60 | ~40 ms | ~40 ms |
-| segmenting | 2 s | — |
-| player startup buffer | 3 segments (~6 s) | ~0.2 s |
-| network (LAN) | ~40 ms | ~40 ms |
-| **total** | **~6 s** | **~0.3–0.8 s** |
-
-The HLS delay is the price of a buffer that survives wifi hiccups and works in Safari/AirPlay without an
-app. That is why both paths exist rather than replacing one with the other.
+Measured, stage by stage, in [latency.md](latency.md).

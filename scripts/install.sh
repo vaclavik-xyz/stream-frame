@@ -37,26 +37,38 @@ for bin in python3 ffmpeg cc curl; do
 done
 [[ $missing -eq 0 ]] || { echo "install the packages above and re-run" >&2; exit 1; }
 
-if [[ -f "${HOME}/.local/share/vulkan/implicit_layer.d/vrcap3.json" ]] ||
-   [[ -f "${HOME}/.local/share/vulkan/implicit_layer.d/vrcap2.json" ]]; then
-  echo "  ! an older vrcap registration exists — it writes to the same shm and would fight this one."
-  echo "    disable it first: mv ~/.local/share/vulkan/implicit_layer.d/vrcap3.json{,.disabled}"
-fi
+for old in vrcap vrcap2 vrcap3; do
+  if [[ -f "${HOME}/.local/share/vulkan/implicit_layer.d/$old.json" ]]; then
+    echo "  ! an older registration exists ($old.json) — it writes to the same shm and would fight this one."
+    echo "    disable it first: mv ~/.local/share/vulkan/implicit_layer.d/$old.json{,.disabled}"
+  fi
+done
 
 say "building the Vulkan layer"
 run make -C "$REPO" layer
 
+say "building the hardware encoder helper"
+run make -C "$REPO" sfenc || echo "  ! not built — the CPU will encode instead, at about ten times the cost" >&2
+
 say "installing to $PREFIX"
 run install -d "$PREFIX/bin" "$PREFIX/layer" "$PREFIX/config" "$PREFIX/server/web"
 run install -m 755 "$REPO/build/libvrcap.so"      "$PREFIX/layer/libvrcap.so"
+if [[ $DRY -eq 1 || -f "$REPO/build/sfenc" ]]; then
+  run install -m 755 "$REPO/build/sfenc"          "$PREFIX/bin/sfenc"
+fi
 run install -m 755 "$REPO/server/streamframe.py"  "$PREFIX/server/streamframe.py"
 run install -m 644 "$REPO/server/settings.py"     "$PREFIX/server/settings.py"
 run install -m 644 "$REPO/server/gaze.py"         "$PREFIX/server/gaze.py"
 run install -m 644 "$REPO/server/hotspot.py"      "$PREFIX/server/hotspot.py"
 run install -m 644 "$REPO/server/clip.py"         "$PREFIX/server/clip.py"
+run install -m 644 "$REPO/server/network.py"      "$PREFIX/server/network.py"
+run install -m 644 "$REPO/server/rtsp_push.py"    "$PREFIX/server/rtsp_push.py"
 run install -m 644 "$REPO/server/vrstreamd.py"    "$PREFIX/server/vrstreamd.py"
 run install -m 644 "$REPO/server/web/index.html"  "$PREFIX/server/web/index.html"
 run install -m 644 "$REPO/server/web/qr.js"       "$PREFIX/server/web/qr.js"
+for icon in favicon.ico icon.svg apple-touch-icon.png; do
+  run install -m 644 "$REPO/server/web/$icon"     "$PREFIX/server/web/$icon"
+done
 run install -m 644 "$REPO/config/mediamtx.yml"    "$PREFIX/config/mediamtx.yml"
 run install -d "$PREFIX/scripts"
 run install -m 755 "$REPO/scripts/smoke-test.sh"  "$PREFIX/scripts/smoke-test.sh"
@@ -85,6 +97,14 @@ Environment=STREAMFRAME_CAP_FPS=60
 Environment=STREAMFRAME_CAP_SHM=/streamframe_frames
 EOF
 fi
+
+# a kill switch written by an older capture-off.sh uses the old name; it has to stay a kill switch
+OFF="$DROPIN/99-streamframe-off.conf"
+if [[ -f "$OFF" ]] && ! grep -q '=STREAMFRAME_CAP_OFF=1' "$OFF"; then
+  if [[ $DRY -eq 1 ]]; then echo "  + add STREAMFRAME_CAP_OFF=1 to $OFF"
+  else echo 'Environment=STREAMFRAME_CAP_OFF=1' >> "$OFF"; fi
+fi
+[[ -f "$OFF" ]] && echo "  ! capture is switched off by $OFF — remove that file to see a picture"
 
 if [[ $WITH_MEDIAMTX -eq 1 ]]; then
   say "fetching MediaMTX (RTSP/WebRTC fan-out)"
