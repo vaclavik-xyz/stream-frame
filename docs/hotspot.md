@@ -57,7 +57,8 @@ gets — no hard-coded `10.35.78.x` anywhere.
 
 6 GHz is newer than most hardware. iPhone 15 Pro and later, Wi-Fi 6E/7 laptops and the Steam Deck OLED
 can see it. An older iPhone, a Steam Deck LCD, or anything Wi-Fi 5 **cannot**, because the AP is not
-transmitting on a band those radios have.
+transmitting on a band those radios have. Having the radio does not guarantee that a phone
+finds a hidden network on it: see [Joining](#joining).
 
 That is a SteamOS decision, not this project's, and it is not fixable from the player: putting the AP on
 5 GHz would put it on the same channel as the station link, and the two would then share airtime
