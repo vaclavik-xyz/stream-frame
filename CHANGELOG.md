@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
 ### Added
 - **Installing with a double click.** `stream-frame-install.desktop` downloads the right package, checks and installs
   it, and shows the address and a code for the phone, in a window of its own. No terminal needed.
@@ -14,6 +16,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 - An update that replaces a service file somebody had changed keeps the old one as `streamframe.service.before-update`.
+
+### Fixed
+- A registration of the capture layer from before 0.1.0 stayed next to the new one, and SteamVR loaded the layer
+  twice. The installer puts it aside.
 
 ## [0.2.0] - 2026-12-30
 

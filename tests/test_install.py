@@ -16,7 +16,7 @@ import pytest
 PACKAGE = os.environ.get("PACKAGE", "")
 pytestmark = pytest.mark.skipif(not PACKAGE, reason="set PACKAGE to an archive from scripts/package.sh")
 TOOLS = ("bash sh env python3 install sed grep head cut mkdir mktemp rm cat uname id dirname awk hostname chmod "
-         "readlink basename tr sha256sum tar gzip cp rmdir ls cmp").split()
+         "readlink basename tr sha256sum tar gzip cp rmdir ls cmp mv date").split()
 
 
 @pytest.fixture()
@@ -116,6 +116,22 @@ def test_removing_leaves_nothing_of_ours_and_everything_else(machine):
     own.unlink()
     assert install().returncode == 0 and uninstall(machine, "--settings").returncode == 0
     assert not (home / "stream-frame").exists() and not settings.exists()
+
+
+def test_the_layer_is_registered_only_once(machine):
+    """Two registrations load it twice into SteamVR's compositor, and both write into the same memory."""
+    install, home, _, _ = machine
+    folder = home / ".local/share/vulkan/implicit_layer.d"
+    folder.mkdir(parents=True)
+    old = json.dumps({"layer": {"name": "VK_LAYER_older", "library_path": str(home / "stream-frame/layer/libvrcap.so")}})
+    (folder / "vrcap.json").write_text(old)
+    (folder / "vrcap.json.replaced").write_text("an even older one")
+    (folder / "steamoverlay_x86_64.json").write_text('{"layer": {"library_path": "steamoverlayvulkanlayer.so"}}')
+    for _ in range(2):
+        assert install().returncode == 0
+        assert sorted(p.name for p in folder.glob("*.json")) == ["steamoverlay_x86_64.json", "streamframe.json"]
+    assert (folder / "vrcap.json.replaced").read_text() == "an even older one"
+    assert [p.read_text() for p in folder.glob("vrcap.json.replaced-*")] == [old]
 
 
 def test_only_an_installation_can_be_removed(machine):

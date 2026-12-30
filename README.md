@@ -160,7 +160,7 @@ locally: poking the panel in dev cannot restart the stream someone is watching.
 | `/` | player page: WebRTC on every device, HLS as fallback or with `#hls`, stats with `t`, fullscreen with `f` |
 | `/live.m3u8`, `/liveN.ts` | HLS playlist and segments (segments honour single `Range` requests) |
 | `/status` | JSON: capture fps, encoder state, restarts, bitrate, layout, viewers, gaze rate and age. Wakes nothing; `?watching=1` starts the encoder |
-| `/healthz` | `{"ok":true,"version":"0.2.0"}` while the daemon lives |
+| `/healthz` | `{"ok":true,"version":"0.3.0"}` while the daemon lives |
 | `/wake` | starts the encoder unless the stream rests; unauthenticated so MediaMTX `runOnDemand` can use it |
 | `/gaze` | JSON: latest gaze sample (degrees, lid values, placement in the frame) and reader health |
 | `/gaze.sse` | the same as server-sent events, one event per new estimate — `curl -N …/gaze.sse` |

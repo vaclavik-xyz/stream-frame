@@ -56,13 +56,6 @@ for bin in $NEED; do
 done
 [[ $missing -eq 0 ]] || { echo "install the packages above and re-run" >&2; exit 1; }
 
-for old in vrcap vrcap2 vrcap3; do
-  if [[ -f "${HOME}/.local/share/vulkan/implicit_layer.d/$old.json" ]]; then
-    echo "  ! an older registration exists ($old.json) — it writes to the same shm and would fight this one."
-    echo "    disable it first: mv ~/.local/share/vulkan/implicit_layer.d/$old.json{,.disabled}"
-  fi
-done
-
 if [[ -f "$REPO/PREBUILT" ]]; then
   say "using the binaries of this package ($(sed -n 's/^version=//p' "$REPO/PREBUILT"))"
 else
@@ -129,6 +122,15 @@ else sed "s|@PREFIX@|$(esc "$PREFIX")|g" "$REPO/config/stream-frame.desktop" > "
 say "registering the layer with the Vulkan loader"
 MANIFEST_DIR="${HOME}/.local/share/vulkan/implicit_layer.d"
 run install -d "$MANIFEST_DIR"
+# A registration from before the first release has another name for the same thing. With both, SteamVR's compositor
+# loads the layer twice, and the two write into one memory. Nobody reads a warning about that, so put it aside.
+for old in "$MANIFEST_DIR"/*.json; do
+  [[ "$old" != "$MANIFEST_DIR/streamframe.json" ]] && grep -qs 'libvrcap[0-9]*\.so' "$old" || continue
+  aside="$old.replaced"
+  [[ -e "$aside" ]] && aside="$old.replaced-$(date +%s)"
+  echo "  an older registration of the layer goes aside: $aside"
+  run mv "$old" "$aside"
+done
 if [[ $DRY -eq 1 ]]; then
   echo "  + sed library_path -> $PREFIX/layer/libvrcap.so into $MANIFEST_DIR/streamframe.json"
 else
