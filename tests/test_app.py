@@ -96,6 +96,17 @@ def test_an_update_restarts_steamvr_only_for_a_new_layer(box, monkeypatch, layer
     assert "from 9.1 to 9.2" in ui.asked[0] and (len(ui.asked) == 2) is asks
 
 
+def test_a_layer_that_was_loaded_twice_asks_for_a_restart_too(box, monkeypatch):
+    source, prefix, _ = box
+    app.setup(Answers(True, "later"), source, prefix)
+    monkeypatch.setattr(app, "layer_in_use", lambda p: True)
+    assert not app.install(source, prefix).restart
+    said = re.search(r'echo "  (an older registration of the layer goes aside)', (ROOT / "scripts" / "install.sh").read_text()).group(1)
+    with open(source / "scripts" / "install.sh", "a") as fh:
+        fh.write(f'echo "  {said}: x"\n')
+    assert app.install(source, prefix).restart
+
+
 def test_a_failed_installation_says_why(box, monkeypatch):
     source, prefix, calls = box
     monkeypatch.setenv("FAIL", "1")

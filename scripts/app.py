@@ -238,7 +238,8 @@ def install(source: Path, prefix: Path, progress: Callable[[str], None] = lambda
         "The part for live video could not be downloaded, so the picture is 2 to 3 seconds late. "
         "Run the installer again when the connection is better.")
     # nothing to do when the compositor already runs this very layer, or will load it when it starts
-    return Installed(True, late, before is False or bool(before and _bytes(prefix / LAYER) != was))
+    twice = any("registration of the layer goes aside" in line for line in said)          # it runs with both until then
+    return Installed(True, late, before is False or bool(before and (twice or _bytes(prefix / LAYER) != was)))
 
 
 def switch(prefix: Path, on: bool) -> None:
