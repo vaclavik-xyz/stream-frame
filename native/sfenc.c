@@ -775,7 +775,9 @@ static void write_stats(const char *path, unsigned long frames, double fps, doub
 int main(int argc, char **argv) {
     Ring ring = {.path = "/dev/shm/streamframe_frames"};
     const char *layout = "mono-flat", *device = "", *stats = "", *pose = "", *tell = "";
-    double fov = 80, steady = .35, pose_offset = .015;   // presented -> lit, on a Steam Frame at 80 Hz
+    double fov = 80, steady = .35, pose_offset = .020;
+    // ^ a frame shows the head as it will be 20 ms after it was presented. Measured on a Steam Frame: how fast the
+    //   picture turned against how fast the head did, 42 s of looking around, 18 to 22 ms in each third of it
     int level = 1;
     int fps = 60, bitrate = 10000000, port = 0, probe = 0, width = 1280, height = 720;
     double epoch = 0;
