@@ -511,7 +511,11 @@ def test_the_microphone_tells_the_wearer_and_costs_no_picture(ring_file, tmp_pat
         if enc.alive() and enc._sound and enc._mic == works and enc.cfg.mic == works and enc.frames > 1:
             break
     state = enc.alive(), enc._sound, enc._mic, enc.cfg.mic
-    enc.forget_mic()
+    enc.cfg.mic = enc._mic = False                            # switched off by hand: what was said is still kept
+    assert enc.forget_mic() and not enc.forget_mic()
+    if works:
+        enc.cfg.mic = True
+        enc.forget_mic()
     enc.shutdown()
     assert state == (True, True, works, works)                # without it the other sound stays
     assert told == [True, False] and not enc.cfg.mic
@@ -1116,8 +1120,8 @@ def test_the_microphone_alone_does_not_pass_for_the_game(monkeypatch):
             break
         time.sleep(0.01)
     assert enc._sound_is_due()
-    enc._game_sound = True
-    assert not enc._sound_is_due()
+    enc._game_sound, enc._mute_until = True, 1.0
+    assert not enc._sound_is_due() and enc._mute_until == 1.0           # nothing to look for
 
 
 @pytest.mark.parametrize("sink_is_gone", [False, True])

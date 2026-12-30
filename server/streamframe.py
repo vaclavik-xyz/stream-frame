@@ -486,6 +486,7 @@ class Encoder:
         self._sound = False
         self._game_sound = False              # the running session carries --audio, not only the microphone
         self._mic = False                     # whether it carries the microphone
+        self._mic_kept = False                # segments kept for clips may have it, even when it is off by now
         self._hw_path: str | None = None      # None = not looked for yet, "" = there is none
         self._hw_failed = False
         self._encoder_name = ""
@@ -513,13 +514,13 @@ class Encoder:
         self._readers_n = 0
 
     def forget_mic(self) -> bool:
-        """Switch the microphone off; True when it was on."""
-        was_on = self.cfg.mic or self._mic
-        if was_on:
+        """Switch the microphone off; True when it was heard since the last time."""
+        kept, self._mic_kept = self._mic_kept, False
+        if self.cfg.mic or self._mic:
             self.cfg.mic = self._mic = False
             tell_wearer(False)
             log("microphone: switched off, nobody is watching")
-        return was_on
+        return kept
 
     # -- lifecycle ----------------------------------------------------------
     def ensure(self) -> None:
@@ -956,6 +957,7 @@ class Encoder:
             cfg.mic = False
             log("microphone: there is none, switched off")
         with_mic = bool(mic)
+        self._mic_kept |= with_mic
         if mic and not audio:
             audio, mic = mic, None                       # nothing else to hear
         opus = bool(audio) and bool(cfg.rtsp_url) and libopus_available()
