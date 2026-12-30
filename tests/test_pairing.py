@@ -212,6 +212,7 @@ def test_a_code_that_does_not_show_gives_the_stream_back(tmp_path, monkeypatch, 
 class Enc:
     lens = False
     request = None
+    started_at = 0
 
     def __getattr__(self, name):
         return lambda *a, **k: {} if name == "status" else 0
@@ -308,6 +309,25 @@ def test_the_headset_itself_needs_no_code_but_a_proxy_on_it_does(site):
     assert site("POST", "/api/settings", {"fps": 30}, host="frame.example.ts.net")[0] == 403
     site("POST", "/api/pair/start", {})
     assert site("GET", "/api/pair/code", host="127.0.0.1")[1]["code"] == site.pairing.screen.codes[0][0]
+
+
+def test_a_resting_stream_is_woken_by_people_only(site, monkeypatch):
+    woken = []
+
+    class Rest:
+        asleep = True
+
+        def person(self):
+            woken.append(1)
+
+    monkeypatch.setattr(vs.Handler, "rest", Rest(), raising=False)
+    monkeypatch.setattr(vs.Handler, "ring", vs.FrameRing("/none"), raising=False)
+    assert site("GET", "/status?watching=1")[1]["resting"] is True
+    code, answer, _ = site("POST", "/whep", {"sdp": "x"})
+    assert code == 503 and answer["resting"] and site("GET", "/live.m3u8")[0] == 503 and not woken
+    assert site("GET", "/wake")[1] == {"waking": False} and not woken          # an RTSP player reconnecting
+    site("GET", "/")
+    assert site("GET", "/live.m3u8?person=1")[0] == 503 and len(woken) == 2
 
 
 def test_asking_too_often_says_how_long_to_wait(site):

@@ -6,23 +6,31 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-30
+
+Updating from 0.1.0:
+
+- Run the installer and restart SteamVR once.
+- Everybody can still watch, but changing settings now takes a paired device: open the settings of the page and
+  press "show a code in the headset".
+- Nothing is recorded any more until you switch the recording on in the settings.
+
 ### Added
 - **A calm picture** (Steam Frame, flat view on the video chip). The view follows the head like a camera on
   a gimbal, keeps the horizon level and corrects the lens with its factory calibration, so straight things
   are straight. `--steady strong|soft|off`, `--level`, `--fov`, or "View" in the settings.
-- **Pairing.** Everybody in the network may watch; changing settings, the microphone, recordings and the
-  list of clips (`GET /clips`) take a device that was paired once. Press the button in the settings, read the six digits
+- **Pairing.** Everybody in the network may watch; changing settings, the microphone, recordings and the list of
+  clips (`GET /clips`) take a device that was paired once. Press the button in the settings, read the six digits
   in the headset, type them in. The stream stands still while the code shows, because whatever is visible in
   the headset is in the stream too. The headset itself and whoever has the `--token` need no code;
   `--control open` keeps it as it was.
+- **The headset rests when nobody wears it.** Ten minutes after it came off the head the stream stops, even with
+  a television still showing it, and it is back by itself when somebody puts the headset on. The page has a
+  button to see the picture anyway. `--unworn 0` turns it off. Works for the flat view on a Steam Frame.
+- **The sound follows you to the headphones.** When SteamOS moves the sound to another device, the stream moves
+  along within ten seconds. Before, it stayed silent until the next start.
 - **The wearer's microphone**, mixed into the stream on request ("Sound" in the settings). Off by default, off
   again when the last viewer leaves, never remembered. The headset plays a sound when it goes on or off.
-
-## [0.2.0] - 2026-12-29
-
-Updating from 0.1.0: run the installer and restart SteamVR once.
-
-### Added
 - Ready-made archives for arm64 and x86_64: installing needs no compiler any more.
 - The player page can be driven without a mouse: the d-pad walks a selection across the toolbar,
   A presses, B steps back, up/down is volume, X clips. The 8BitDo Pro 2 on the Deck is seen twice
@@ -40,6 +48,14 @@ Updating from 0.1.0: run the installer and restart SteamVR once.
   browsers and iOS request them unprompted, and a 401 there just leaves a blank tab icon.
 
 ### Changed
+- **A new installation records nothing.** The service used to write the video (up to 20 GB) and the gaze file from
+  the first day. Now recording starts when you switch it on in the settings. An update changes the service of
+  an existing installation too: switch the recording on in the settings if you want it, and add `--gaze-csv` to
+  the service for the gaze file. New recordings go to `~/streamframe-recordings`; those in `~/recordings` stay
+  where they are, and nothing deletes them any more.
+- The gaze file takes at most 200 MB together with the one before it (`--gaze-limit`), and a recording waits
+  while less than 2 GB are left on the disk.
+- Asking for `/status` no longer starts the encoder. `/status?watching=1` does what `/status` did.
 - **The capture layer no longer slows the compositor.** Time inside its present call fell from 3.6 ms to
   0.06 ms per frame, and to nothing while nobody watches. It reads from cached memory, copies on a thread of
   its own and captures only the part that is shown. Needs one restart of SteamVR after the update; the new
@@ -71,6 +87,7 @@ Updating from 0.1.0: run the installer and restart SteamVR once.
   a viewer's browser.
 
 ### Fixed
+- The player page stayed black in browsers that forbid storage.
 - A request that is not HTTP no longer fills the log with a traceback.
 - A fresh install captured nothing: the layer waited for `VRSTREAM_CAP`, the installer set `STREAMFRAME_CAP`.
 - A missing sound device stopped the picture as well.

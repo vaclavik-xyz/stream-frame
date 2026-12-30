@@ -85,7 +85,7 @@ def wait_for_api(port, timeout=10):
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/status", timeout=1.0):
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/status?watching=1", timeout=1.0):
                 return
         except OSError:
             time.sleep(0.1)

@@ -153,21 +153,31 @@ of about one `hls_time`, and labelled `source: "segment"` so nobody mistakes it 
 
 ## Lifecycle
 
-* **On demand.** Any HTTP request (page, playlist, segment, `/status`) sets a "wanted" flag; the
-  supervisor starts ffmpeg. The VR box does no encoding when nobody watches.
+* **On demand.** The page, the playlist, a segment, the WebRTC handshake and `/status?watching=1`, which
+  the open page asks for, set a "wanted" flag; the supervisor starts the encoder. Other requests wake nothing,
+  a plain `/status` among them, so a monitoring tool may ask as often as it likes. The VR box does no
+  encoding when nobody watches.
 * **Supervised.** If ffmpeg exits early, the supervisor restarts it with backoff (200 ms → 3 s) and keeps
   the same segment numbering, so a crash is a short freeze in the viewer, not a dead stream. Segment
   numbers only ever grow (a cached `live0.ts` must never come back with different bytes).
-* **Idle stop.** After `--idle` seconds without HTTP traffic *and* with no RTSP/WebRTC readers
+* **Idle stop.** After `--idle` seconds without such a request *and* with no RTSP/WebRTC readers
   (`/v3/paths/list`), the encoder is closed and its playlist and segments are deleted — a playlist that
   points at deleted segments is worse than a 404, and the next request wakes the encoder anyway.
+* **Nobody wears it.** `server/rest.py` stops the stream after `--unworn` seconds off the head, viewers or not.
+  sfpose passes on what SteamVR says about the proximity sensor and goes on running, so the stream starts again
+  within a second or two of the headset being worn. Players that reconnect by themselves, RTSP ones through
+  `/wake` included, do not wake it. Opening the page does, and so does `/status?watching=1&person=1`. Only the flat view through the real lens runs
+  sfpose, so nothing rests with the other layouts.
 * **Wake from RTSP.** MediaMTX `runOnDemand` pings `/wake` (unauthenticated, unlike `/status`) when a
   player connects to `rtsp://…/vr`, so a Deck with no browser open still gets a stream in a couple of
-  seconds, token or no token.
+  seconds, token or no token. Not while the stream rests, see above.
 * **Recovery hooks.** A compositor restart replaces the ring inode: whoever reads the ring notices and
   reopens it, or starts over if the size changed. A muxer that dies ends the session and both processes
   start again. If it died of its sound input, the picture goes on without it; the source is tried
-  on the side after a minute, then at growing intervals, and the encoder restarts once when it works.
+  on the side after a minute, then at growing intervals, and the encoder restarts once when it works. The
+  same goes for a video chip that failed: x264 takes over, and the chip is asked again after a minute.
+* **Starting over.** Sound that moves to other headphones and a system clock that gets set (both picture and
+  sound are stamped with it) end the session, and the next one takes them in: a freeze of a third of a second.
 * **One daemon per machine.** A lock file prevents two instances from fighting over the same playlist;
   SIGTERM stops ffmpeg first and only then the HTTP server, off the `serve_forever()` thread.
 

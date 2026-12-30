@@ -24,11 +24,11 @@ else
   echo; echo "$fails check(s) failed"; exit 1
 fi
 
-# /status also starts the on-demand encoder, so poll until capture delivers frames
+# /status?watching=1 also starts the on-demand encoder, so poll until capture delivers frames
 status=""
 fps=""
 for _ in $(seq 1 30); do
-  status="$(curl -fsS -m 10 "$BASE/status" 2>/dev/null)" || { sleep 1; continue; }
+  status="$(curl -fsS -m 10 "$BASE/status?watching=1" 2>/dev/null)" || { sleep 1; continue; }
   fps="$(printf '%s' "$status" | json fps)"
   [[ -n "$fps" ]] && awk -v f="$fps" 'BEGIN{exit !(f>1)}' && break
   sleep 1

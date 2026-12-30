@@ -32,7 +32,7 @@ def free_port() -> int:
 
 
 def status(port: int) -> dict:
-    url = f"http://127.0.0.1:{port}/status"
+    url = f"http://127.0.0.1:{port}/status?watching=1"
     with urllib.request.urlopen(url, timeout=1.0) as resp:
         return json.loads(resp.read().decode("utf-8"))
 

@@ -7,14 +7,16 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=%h/stream-frame/server
-ExecStart=@PYTHON@ %h/stream-frame/server/streamframe.py --bitrate 4M \
-  --record %h/recordings --record-time 300 --record-limit 20G --gaze-csv %h/recordings \
-  --audio auto
+ExecStart=@PYTHON@ %h/stream-frame/server/streamframe.py --bitrate 4M --audio auto
 Restart=always
 RestartSec=3
 # give the encoder time to finish the segment and exit cleanly
 KillSignal=SIGTERM
-TimeoutStopSec=10
+TimeoutStopSec=20
+# Everybody is asked to stop, also what a daemon that died leaves behind, and nobody is killed: the helpers that
+# talk to SteamVR share locks with its server, and one that dies holding one takes SteamVR down. The daemon ends
+# itself when its own way out takes too long.
+SendSIGKILL=no
 
 [Install]
 WantedBy=default.target

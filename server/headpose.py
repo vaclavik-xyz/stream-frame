@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 import subprocess
 import threading
 import time
@@ -15,6 +16,21 @@ CALIBRATION = "/persist/device_config.json"      # written at the factory, reada
 AHEAD_MS = "25"                      # how far sfpose looks into the future: further than any frame is ahead
 NO_USE = (3, 5)                      # exit codes: no OpenVR library, or one without the interface we know
 
+
+ACTIVITY_AT = 266368                 # in the pose file: how the headset is used, padding, last sign of life
+
+
+def worn(path: str) -> bool | None:
+    """Whether somebody wears the headset, None when nobody can tell."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(ACTIVITY_AT)
+            activity, _, beat = struct.unpack("<iIQ", fh.read(16))
+    except (OSError, struct.error):
+        return None
+    if time.monotonic_ns() - beat > 5e9:
+        return None
+    return activity == 1             # EDeviceActivityLevel: 1 in use, 2 just taken off, 0, 3 and 4 idle or asleep
 
 
 def optics(path: str = CALIBRATION) -> list[float] | None:

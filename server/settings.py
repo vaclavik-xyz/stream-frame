@@ -249,6 +249,11 @@ def load(path: str) -> dict:
     if data.get("version") != SETTINGS_VERSION:
         return {}
     stored = data.get("settings")
+    # Up to 0.2 the service recorded from the first day, and any saved change wrote that down as if it had been
+    # wanted. Such a file does not know it was a choice; from then on the switch counts.
+    # Switched off is a choice either way.
+    if isinstance(stored, dict) and not data.get("record_was_chosen") and stored.get("record") is not False:
+        stored = {k: v for k, v in stored.items() if k != "record"}
     return {k: v for k, v in stored.items() if k not in MOMENTARY} if isinstance(stored, dict) else {}
 
 
@@ -256,7 +261,7 @@ def save(path: str, values: dict) -> None:
     """Persist the settings that are currently running — atomically, owner-only."""
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     values = {name: value for name, value in values.items() if name not in MOMENTARY}
-    payload = {"version": SETTINGS_VERSION, "settings": values,
+    payload = {"version": SETTINGS_VERSION, "settings": values, "record_was_chosen": True,
                "about": "written by the daemon after the pipeline ran with these values"}
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".settings-")
     try:

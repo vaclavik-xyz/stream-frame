@@ -56,7 +56,8 @@ looking at second 12". Both files live on the headset's clock; nothing else has 
 
 - `/status` → `record.enabled` is false: `--record` was not passed, or it was `off`.
 - `record.enabled` is true and `record.files` stays at 0: ffmpeg is not running (`encoder: false`) — open
-  the page or `curl /wake` first, since nothing is encoded while nobody watches.
+  the page first, since nothing is encoded while nobody watches or the stream rests.
+- `record.waiting` says why it pauses: less than 2 GB are left on the disk.
 - The `segment` branch is `onfail=ignore` inside the tee: if the folder is not writable, the live stream
   keeps working and only the recording is missing. The reason is in `/tmp/streamframe-ffmpeg.log`.
 - A chunk that is the newest in the folder while the encoder runs is still open (`"open": true`) and will

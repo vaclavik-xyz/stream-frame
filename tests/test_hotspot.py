@@ -10,7 +10,7 @@ import hotspot  # noqa: E402
 STEAMOS_CONF = """interface=wlanap
 driver=nl80211
 ctrl_interface=/var/run/hostapd
-ssid=frame_302A795C
+ssid=frame_00C0FFEE
 ignore_broadcast_ssid=1
 hw_mode=a
 channel=37
@@ -34,7 +34,7 @@ def fake_run(ip="wlanap  UP  10.35.78.1/24 fe80::1/64", stations="",
 
 def test_parse_conf_reads_the_fields_a_client_needs():
     parsed = hotspot.parse_conf(STEAMOS_CONF)
-    assert parsed["ssid"] == "frame_302A795C"
+    assert parsed["ssid"] == "frame_00C0FFEE"
     assert parsed["password"] == "correct horse"      # SAE password, not wpa_passphrase
     assert parsed["security"] == "WPA3"
     assert parsed["hidden"] is True                   # ignore_broadcast_ssid=1
@@ -80,7 +80,7 @@ def test_state_falls_back_to_unavailable_when_the_interface_has_no_address(tmp_p
     conf = tmp_path / "c.conf"
     conf.write_text(STEAMOS_CONF)
     info = hotspot.state(conf=str(conf), run=fake_run(ip="wlanap  DOWN "), fresh=True)
-    assert info["ssid"] == "frame_302A795C" and info["available"] is False
+    assert info["ssid"] == "frame_00C0FFEE" and info["available"] is False
 
 
 def test_summary_builds_the_url_the_qr_payload_and_the_mdns_name(tmp_path):
@@ -90,7 +90,7 @@ def test_summary_builds_the_url_the_qr_payload_and_the_mdns_name(tmp_path):
     assert info["url"] == "http://10.35.78.1:8101/"
     assert info["mdns"].startswith("http://") and info["mdns"].endswith(".local:8101/")
     # iOS and Android both expect T:WPA for WPA2 and WPA3 alike
-    assert info["wifi_payload"] == "WIFI:T:WPA;S:frame_302A795C;P:correct horse;H:true;;"
+    assert info["wifi_payload"] == "WIFI:T:WPA;S:frame_00C0FFEE;P:correct horse;H:true;;"
 
 
 def test_summary_leaves_the_payload_empty_for_an_open_network(tmp_path):

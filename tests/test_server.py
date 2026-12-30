@@ -345,11 +345,11 @@ def test_version_flag(capsys):
 
 def test_status_payload(server):
     base, _, enc = server
-    code, body, _ = get(base + "/status")
+    code, body, _ = get(base + "/status?watching=1")
     payload = json.loads(body)
     assert code == 200
     assert payload["fps"] == 37.5 and payload["readers"] == 2 and payload["layout"] == "mono-flat"
-    assert enc.calls == 1          # requesting status wakes the encoder
+    assert enc.calls == 1          # the page asks like this, and that wakes the encoder
 
 
 def test_page_gets_substitutions(server):
@@ -1420,6 +1420,80 @@ def test_the_head_is_followed_only_for_the_flat_view(ring_file):
     enc.cfg.layout = "stereo"
     enc._open_ring(True)
     assert not enc.lens and did == ["start", "stop"]
+
+
+def test_the_video_chip_gets_another_chance(tmp_path):
+    """Busy for a moment is not broken for the evening: x264 costs the game more than a core."""
+    enc = vs.Encoder(vs.Config(shm=str(tmp_path / "x")), vs.FrameRing("/x"))
+    answers = tmp_path / "answers"
+    enc._hw_path = fake_helper(tmp_path, f"[ -e {answers} ] || exit 1")
+    enc._hw_failed, enc._hw_again = True, time.monotonic() + 100
+    assert not enc._hw_is_due()                              # not yet
+    enc._hw_again = 0.0
+    assert not enc._hw_is_due() and enc._hw_again > time.monotonic() + 50      # asked on the side, and not all the time
+    time.sleep(0.5)
+    assert not enc._hw_is_due() and enc._hw_failed           # still no answer
+    answers.touch()
+    enc._hw_again = 0.0
+    enc._hw_is_due()
+    for _ in range(100):
+        if enc._hw_back:
+            break
+        time.sleep(0.02)
+    assert enc._hw_is_due() and not enc._hw_failed and not enc._hw_is_due()
+
+
+def test_a_clock_that_gets_set_starts_the_stream_over(monkeypatch):
+    enc = encoder(vs.Config())
+    enc._clock = time.time() - time.monotonic()
+    assert not enc._clock_was_set()
+    real = time.time
+    for moved, over in ((0.1, False), (-3600, True), (5, True)):
+        monkeypatch.setattr(vs.time, "time", lambda moved=moved: real() + moved)
+        assert enc._clock_was_set() is over
+        monkeypatch.setattr(vs.time, "time", real)
+
+
+def test_the_sound_is_followed_to_the_headphones(monkeypatch):
+    enc = encoder(vs.Config(audio="auto"))
+    sink = ["speaker.monitor"]
+    monkeypatch.setattr(vs, "resolve_audio", lambda c: sink[0])
+    monkeypatch.setattr(enc, "alive", lambda: True)
+    enc._heard, enc._game_sound = ("speaker.monitor", None), True
+    enc.follow_sound()
+    sink[0] = "headphones.monitor"
+    enc.follow_sound()
+    assert not enc._sound_back                               # devices come and go while they switch
+    sink[0] = None
+    enc.follow_sound()
+    assert not enc._sound_back                               # no answer is no other device
+    sink[0] = "headphones.monitor"
+    enc.follow_sound()
+    enc.follow_sound()
+    assert enc._sound_back and enc._sound_is_due()
+    enc._heard = ("headphones.monitor", None)
+    enc.follow_sound()
+    enc.follow_sound()
+    assert not enc._sound_back
+
+
+def test_asking_for_the_state_wakes_nobody(server, monkeypatch):
+    base, _, enc = server
+    woken = []
+    monkeypatch.setattr(enc, "ensure", lambda: woken.append(1))
+    monkeypatch.setattr(vs, "LAST_REQUEST", 0.0)
+    for path in ("/status", "/api/settings", "/api/route", "/api/hotspot", "/healthz", "/gaze", "/clips", "/nothing"):
+        get(base + path)
+    assert not woken and vs.LAST_REQUEST == 0.0
+    get(base + "/status?watching=1")
+    get(base + "/")
+    assert len(woken) == 2 and vs.LAST_REQUEST > 0
+
+
+def test_the_page_never_touches_storage_unprotected():
+    """Forbidden storage throws on the first touch, and the page stayed black."""
+    page = (ROOT / "server" / "web" / "index.html").read_text()
+    assert page.count("localStorage") == 2 and page.count("try { localStorage") + page.count("try { return localStorage") == 2
 
 
 def test_a_hardware_encoder_that_fails_hands_over_to_x264(ring_file, tmp_path, monkeypatch):

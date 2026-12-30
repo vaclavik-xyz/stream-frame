@@ -15,7 +15,7 @@
 
 #define DEG (M_PI / 180)
 #define LIMIT (13 * DEG)              // how far the calm view may leave the head, where the lens shows that much
-#define LIMIT_ROLL (30 * DEG)
+#define LIMIT_ROLL (30 * DEG)         // how far the tilt may lag behind where it should be
 #define DRIFT_HZ .35
 #define JUMP (25 * DEG)               // more than this from one frame to the next is no movement of a head
 #define RIM .91                       // SteamVR draws a disc on the square panel; its radius, for half a panel
@@ -187,7 +187,10 @@ static Rot steady_view(Steady *s, const double q[4], uint64_t t) {
     double dt = (double)(int64_t)(t - s->t) / 1e9;
     // Looking straight up or down, "level" means nothing and yaw spins: give in to the head there
     double poles = fmin(1, fmax(0, (80 * DEG - fabs(pitch)) / (20 * DEG)));
-    double upright = s->level ? roll * (1 - poles) : roll;
+    // Upside down it means nothing either: 179 degrees one way is 179 the other, and the picture would flip.
+    // Lying on the side is not that, it is levelled like any other tilt
+    double level = s->level ? poles * fmin(1, fmax(0, (165 * DEG - fabs(roll)) / (35 * DEG))) : 0;
+    double upright = roll * (1 - level);
     // The headset was picked up, or tracking found itself again somewhere else: nothing to be calm about
     int jumped = fabs(wrap(yaw - s->yaw.was)) * poles > JUMP || fabs(pitch - s->pitch.was) > JUMP;
     if (!s->started || jumped || dt < 0 || dt > .5 || s->hz <= 0) {
@@ -201,7 +204,6 @@ static Rot steady_view(Steady *s, const double q[4], uint64_t t) {
     }
     s->t = t;
     double tilt = wrap(s->roll.pos - roll);
-    if (fabs(tilt) > LIMIT_ROLL) tilt = copysign(LIMIT_ROLL, tilt);
     // Off to the side, up and tilted at once can be more than the lens has: then go back towards where the
     // head looks, as little as it takes, and the tilt last
     Rot to_head = rot_back(head), view = {{{0}}};

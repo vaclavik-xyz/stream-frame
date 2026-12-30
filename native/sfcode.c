@@ -134,6 +134,7 @@ int main(int argc, char **argv) {
             const struct timespec nap = {0, 50000000};
             nanosleep(&nap, NULL);
             if (vr_quitting(sys)) { g_stop = 1; rc = 7; }
+            if (vr_orphan()) g_stop = 1;
             clock_gettime(CLOCK_MONOTONIC, &now);
         } while (!g_stop && now.tv_sec < end.tv_sec);
     }

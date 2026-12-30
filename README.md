@@ -57,6 +57,8 @@ The numbers come from `scripts/latency_bench.py`, which reads a clock out of the
   the lens as it was measured at the factory, so straight things are straight. One setting turns it off.
 - **Your voice, when you want it.** A switch in the settings adds the headset's microphone to the sound. It is
   off by default and goes off by itself when nobody watches.
+- **It rests with you.** Ten minutes after the headset came off, the stream stops, whatever is still showing it,
+  and is back when somebody puts the headset on.
 - **Watching is open, control is not.** Settings, the microphone, recordings and the list of clips take a device that was paired
   once, with a code that appears inside the headset.
 - **Self-healing on both ends.** The page reconnects by itself and returns from HLS to live video when it
@@ -151,9 +153,9 @@ locally: poking the panel in dev cannot restart the stream someone is watching.
 |---|---|
 | `/` | player page: WebRTC on every device, HLS as fallback or with `#hls`, stats with `t`, fullscreen with `f` |
 | `/live.m3u8`, `/liveN.ts` | HLS playlist and segments (segments honour single `Range` requests) |
-| `/status` | JSON: capture fps, encoder state, restarts, bitrate, layout, viewers, gaze rate and age |
+| `/status` | JSON: capture fps, encoder state, restarts, bitrate, layout, viewers, gaze rate and age. Wakes nothing; `?watching=1` starts the encoder |
 | `/healthz` | `{"ok":true,"version":"0.2.0"}` while the daemon lives |
-| `/wake` | starts the encoder; unauthenticated so MediaMTX `runOnDemand` can use it |
+| `/wake` | starts the encoder unless the stream rests; unauthenticated so MediaMTX `runOnDemand` can use it |
 | `/gaze` | JSON: latest gaze sample (degrees, lid values, placement in the frame) and reader health |
 | `/gaze.sse` | the same as server-sent events, one event per new estimate — `curl -N …/gaze.sse` |
 | `/gaze.csv` | download the gaze recording so far (needs `--gaze-csv`) |
@@ -175,6 +177,7 @@ curl -s http://<host>:8101/status | python3 -m json.tool
 ```
 --layout mono-flat|mono-round|stereo|mono-flat-right   what to send to the TV (default mono-flat)
 --steady strong|soft|off   --no-level   --fov 60|70|80  the calm picture of the flat view (Steam Frame)
+--unworn 600                                   seconds off the head until the stream rests, 0 = never
 --control paired|open                          who may change things: paired devices, or everybody
 --vf "<ffmpeg filter>"                                bypass the presets entirely
 --bitrate 4M          --fps 60          --preset ultrafast
@@ -187,6 +190,7 @@ curl -s http://<host>:8101/status | python3 -m json.tool
 --gaze-shm /dev/shm/eye-server.mmap            where that record lives
 --gaze-fov 100x90                              degrees the flat picture covers, for the reticle
 --gaze-csv auto|<dir>|<file>                   append gaze samples to a CSV (default: off)
+--gaze-limit 200M                              disk space that CSV may take, together with the one before it
 --record auto|<dir>        --record-time 300   --record-limit 20G
                                                write MP4 chunks (default: off); docs/recording.md
 --threads 0        --nice 10        --adapt / --no-adapt

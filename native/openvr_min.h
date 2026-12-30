@@ -1,7 +1,8 @@
 // openvr_min.h — the little that our clients of SteamVR share: finding the library, connecting, leaving.
 //
 // A client must be ended with SIGTERM and given time. It shares locks with SteamVR's server, and one that is
-// killed while it holds such a lock can take SteamVR down with it. The library is loaded at run time, so this
+// killed while it holds such a lock can take SteamVR down with it. So nobody kills it (SendSIGKILL=no in
+// systemd/streamframe.service), and it leaves by itself when whoever started it is gone. The library is loaded at run time, so this
 // builds anywhere and does without it where there is none.
 #ifndef OPENVR_MIN_H
 #define OPENVR_MIN_H
@@ -11,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 // The part of openvr_capi.h this program needs. Function tables only ever change together with their
 // version string, so asking for exactly this one is safe on every SteamVR that has it.
@@ -40,11 +42,16 @@ typedef struct {
 static volatile sig_atomic_t g_stop;
 static void on_signal(int s) { (void)s; g_stop = 1; }
 
+// Call before anything slow; afterwards `vr_orphan` tells whether the parent is still the same.
+static pid_t g_parent;
+static int vr_orphan(void) { return g_parent && getppid() != g_parent; }
+
 static void (*vr_close)(void);
 static intptr_t (*vr_get)(const char *, int *);
 
 // 0, or the exit code that says why not: 3 no library, 4 SteamVR is not up.
 static int vr_open(int kind, const char *who) {
+    g_parent = getppid();
     const char *libs[] = {getenv("STREAMFRAME_OPENVR"), "/opt/steamvr/bin/linuxarm64/libopenvr_api.so", "libopenvr_api.so"};
     void *lib = NULL;
     for (int i = 0; i < 3 && !lib; ++i) if (libs[i] && *libs[i]) lib = dlopen(libs[i], RTLD_NOW | RTLD_LOCAL);
