@@ -1,6 +1,7 @@
 // The file sfpose writes and sfenc reads. Plain memory, sequence by time stamp, no locks.
 #ifndef SFPOSE_H
 #define SFPOSE_H
+#include <stddef.h>
 #include <stdint.h>
 
 #define POSE_MAGIC 0x32504653u        // "SFP2"
@@ -21,4 +22,7 @@ typedef struct {
     uint64_t beat_ns, count;          // count: samples written so far, the newest is ring[(count - 1) % POSE_N]
     PoseSample ring[POSE_N];
 } PoseFile;
+
+// server/headpose.py reads these two at fixed places
+_Static_assert(offsetof(PoseFile, activity) == 266368 && offsetof(PoseFile, beat_ns) == 266376, "change ACTIVITY_AT in server/headpose.py too");
 #endif

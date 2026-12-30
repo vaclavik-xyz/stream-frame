@@ -163,6 +163,11 @@ of about one `hls_time`, and labelled `source: "segment"` so nobody mistakes it 
 * **Idle stop.** After `--idle` seconds without such a request *and* with no RTSP/WebRTC readers
   (`/v3/paths/list`), the encoder is closed and its playlist and segments are deleted — a playlist that
   points at deleted segments is worse than a 404, and the next request wakes the encoder anyway.
+* **Nobody wears it.** `server/rest.py` stops the stream after `--unworn` seconds off the head, viewers or not.
+  sfpose passes on what SteamVR says about the proximity sensor and goes on running, so the stream starts again
+  within a second or two of the headset being worn. Players that reconnect by themselves get a 503 and do not
+  wake it; the page, `/wake` and any request with `person=1` do. Only the flat view through the real lens runs
+  sfpose, so nothing rests with the other layouts.
 * **Wake from RTSP.** MediaMTX `runOnDemand` pings `/wake` (unauthenticated, unlike `/status`) when a
   player connects to `rtsp://…/vr`, so a Deck with no browser open still gets a stream in a couple of
   seconds, token or no token.

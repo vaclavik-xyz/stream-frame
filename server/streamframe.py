@@ -53,6 +53,7 @@ import hotspot
 import network
 import pairing
 import quality
+import rest
 import rtsp_push
 import settings as prefs
 import view as views
@@ -228,6 +229,7 @@ class Config:
     hls_time: int = 1
     hls_window: int = 16
     clip_window: float = 90.0          # seconds of history kept aside so a clip can reach back
+    unworn: float = 600.0              # seconds off the head after which the stream rests, viewers or not; 0 = never
     idle: float = 30.0                 # seconds without a viewer; starting again takes about one
     audio: str = ""                    # "" = off, "auto" = default sink monitor, or a pulse source
     mic: bool = False                  # the wearer's microphone on top of it; only ever switched on by hand
@@ -514,6 +516,7 @@ class Encoder:
             want = WANT_PATH if cfg.shm == RING_PATH else ""
         # beside the real ring only, like the request: a test must not talk to SteamVR
         self.pose = headpose.HeadPose(find_tool("sfpose") if cfg.shm == RING_PATH else "", POSE_PATH, log)
+        self.keep_pose = False                # the stream rests, but whether the headset is worn still matters
         self.lens = False                     # whether the running encoder sees through the real lens
         self.request = capture_request.CaptureRequest(want) if want else None
         self.live_bitrate = 0                 # what the running encoder was told, bits per second
@@ -796,7 +799,8 @@ class Encoder:
                 self._close_push()
                 if self.request is not None:
                     self.request.rest()                  # the compositor gets its time back
-                self.pose.stop()
+                if not self.keep_pose:
+                    self.pose.stop()
                 self._sound_back, self._mute_until = False, 0.0      # the next viewer gets a fresh try
                 self._hw_failed, self._hw_back, self._hw_for = False, False, 60.0
                 self._want.wait()
@@ -946,7 +950,7 @@ class Encoder:
         """Picture and sound are stamped with the wall clock. When that gets set, after a boot or a sleep, the
         stamps jump with it, and players stand still until they have caught up."""
         moved = time.time() - time.monotonic() - self._clock
-        if abs(moved) < 0.3:
+        if not self._clock or abs(moved) < 0.3:
             return False
         log(f"the clock was set by {moved:+.1f} s, starting the stream over")
         return True
@@ -1407,6 +1411,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     ring: FrameRing
     runtime: Runtime
     pairing: pairing.Pairing | None = None
+    rest: rest.Rest | None = None
     gaze: EyeSource | None = None
     gaze_rec: GazeRecorder | None = None
 
@@ -1477,6 +1482,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         """Watching is for everybody who gets here. Changing the stream is not."""
         # with a token set, nobody without it comes this far (_authorized)
         return self.cfg.control == "open" or bool(self.cfg.token) or self._from_headset() or bool(self._paired())
+
+    def _resting(self) -> bool:
+        return self.rest is not None and self.rest.asleep
 
     def _refuse_control(self, head: bool = False) -> None:
         self._json({"error": "pair this device first: open the settings of the page", "pair": True}, 403, head=head)
@@ -1760,7 +1768,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._json({"error": "this request came from another site"}, 403)
             return
         if url.path == "/whep":
+            if "person" in query and self.rest is not None:
+                self.rest.person()
             LAST_REQUEST = time.monotonic()
+            if self._resting():
+                self.close_connection = True          # the offer stays unread
+                self._json({"error": "nobody wears the headset, the stream rests", "resting": True}, 503)
+                return
             self.enc.ensure()
             self._whep("POST")
             return
@@ -1839,6 +1853,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._asset(os.path.join(HERE, "web", path.lstrip("/")), ctype, head, max_age=86400)
             return
         if path == "/wake":                       # MediaMTX runOnDemand target, no token needed
+            if self.rest is not None:
+                self.rest.person()
             self.enc.ensure()
             LAST_REQUEST = time.monotonic()
             self._json({"waking": True}, head=head)
@@ -1861,7 +1877,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # state as often as it likes without waking the headset.
         if path in ("/", "/index.html", "/live.m3u8") or path.endswith(".ts") or (path == "/status" and "watching" in query):
             LAST_REQUEST = time.monotonic()
-            self.enc.ensure()
+            if self.rest is not None and (path in ("/", "/index.html") or "person" in query):
+                self.rest.person()
+            if not self._resting():
+                self.enc.ensure()
+            elif path == "/live.m3u8":
+                self._json({"error": "nobody wears the headset, the stream rests", "resting": True}, 503, head=head)
+                return
 
         if path == "/api/settings":
             may, me = self._may_control(), self._paired()
@@ -1884,6 +1906,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 gaze["csv"] = self.gaze_rec.info()
             self._json({"fps": round(fps, 1), "gaze": gaze, "record": self._record_status(),
                         "code_shown": bool(self.pairing and self.pairing.screen and self.pairing.screen.busy),
+                        "resting": self._resting(),
                         "clip_window": self.cfg.clip_window, "picture": self._picture_state(),
                         **self.enc.status()}, head=head)
             return
@@ -2246,6 +2269,13 @@ def clear_hls(cfg: Config) -> None:
                 pass
 
 
+def tidy_up(cfg: Config, enc: Encoder) -> None:
+    """After the stream has stopped for good."""
+    clear_hls(cfg)              # a stale playlist pointing at deleted segments is worse than none
+    if enc.forget_mic():        # whoever comes next finds it off, and cannot cut a clip of it either
+        shutil.rmtree(clips.recent_dir(cfg.hls_dir), ignore_errors=True)
+
+
 def watchdog(cfg: Config, enc: Encoder, ring: FrameRing) -> None:
     """Idle stop, bitrate adaptation, recording limit. Never raises out of the loop."""
     ticks = 0
@@ -2294,9 +2324,7 @@ def watchdog(cfg: Config, enc: Encoder, ring: FrameRing) -> None:
                 log("idle, stopping encoder")
                 enc.quality.reset()
                 enc.stop(wait=4.0)          # returns once the child is reaped
-                clear_hls(cfg)              # a stale playlist pointing at deleted segments is worse
-                if enc.forget_mic():        # whoever comes next finds it off, and cannot cut a clip of it either
-                    shutil.rmtree(clips.recent_dir(cfg.hls_dir), ignore_errors=True)
+                tidy_up(cfg, enc)
                 continue
         except Exception as exc:                      # keep the watchdog alive no matter what
             log(f"watchdog: {type(exc).__name__}: {exc}")
@@ -2329,6 +2357,9 @@ def build_config(argv=None) -> Config:
                                                          "/dev/shm/eye-server.mmap"))
     ap.add_argument("--gaze-csv", default=_env("GAZE_CSV", ""),
                     help='append every gaze sample to a CSV: "auto" = <hls-dir>/gaze.csv, or a path')
+    ap.add_argument("--unworn", type=float, default=float(_env("UNWORN", 600)),
+                    help="seconds nobody wears the headset after which the stream rests, viewers or not; "
+                         "0 = never (known only for the flat view on a Steam Frame)")
     ap.add_argument("--gaze-limit", default="200M", help="disk space the gaze recording may take, 0 = no limit")
     ap.add_argument("--gaze-fov", default=_env("GAZE_FOV", "100x90"),
                     help="horizontal x vertical degrees the flat image covers, for reticle placement")
@@ -2447,6 +2478,8 @@ def main(argv=None) -> int:
     srv = Server((cfg.bind, cfg.port), Handler)
 
     threading.Thread(target=watchdog, args=(cfg, enc, ring), daemon=True).start()
+    Handler.rest = rest.Rest(enc, cfg.unworn, lambda: LAST_REQUEST, lambda: tidy_up(cfg, enc), log=log)
+    Handler.rest.start()
 
     # the last --clip-window seconds stay on disk: a clip is a concat of links, never a re-encode
     shutil.rmtree(clips.recent_dir(cfg.hls_dir), ignore_errors=True)

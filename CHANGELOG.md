@@ -15,6 +15,9 @@ All notable changes to this project are documented here. The format follows
   in the headset, type them in. The stream stands still while the code shows, because whatever is visible in
   the headset is in the stream too. The headset itself and whoever has the `--token` need no code;
   `--control open` keeps it as it was.
+- **The headset rests when nobody wears it.** Ten minutes after it came off the head the stream stops, even with
+  a television still showing it, and it is back by itself when somebody puts the headset on. The page has a
+  button to see the picture anyway. `--unworn 0` turns it off. Works for the flat view on a Steam Frame.
 - **The sound follows you to the headphones.** When SteamOS moves the sound to another device, the stream moves
   along within ten seconds. Before, it stayed silent until the next start.
 - **The wearer's microphone**, mixed into the stream on request ("Sound" in the settings). Off by default, off

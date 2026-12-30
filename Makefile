@@ -106,6 +106,7 @@ install-units: $(if $(filter Linux,$(shell uname -s)),sfenc sfpose sfcode,)
 	install -m 644 server/view.py $(PREFIX)/server/view.py
 	install -m 644 server/headpose.py $(PREFIX)/server/headpose.py
 	install -m 644 server/pairing.py $(PREFIX)/server/pairing.py
+	install -m 644 server/rest.py $(PREFIX)/server/rest.py
 	install -m 644 server/capture_request.py $(PREFIX)/server/capture_request.py
 	install -m 644 server/rtsp_push.py $(PREFIX)/server/rtsp_push.py
 	install -m 644 server/vrstreamd.py $(PREFIX)/server/vrstreamd.py   # alias for existing units

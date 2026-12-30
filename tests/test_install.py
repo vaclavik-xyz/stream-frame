@@ -54,7 +54,7 @@ def test_installs_without_a_compiler(machine):
                              capture_output=True, text=True)
     assert started.returncode == 0, started.stderr
     assert re.search(r"version=(\S+)", (root / "PREBUILT").read_text()).group(1) in started.stdout
-    for name in ("bin/sfenc", "bin/sfpose", "bin/sfcode", "server/pairing.py", "layer/libvrcap.so", "server/web/index.html", "server/web/favicon.ico"):
+    for name in ("bin/sfenc", "bin/sfpose", "bin/sfcode", "server/pairing.py", "server/rest.py", "layer/libvrcap.so", "server/web/index.html", "server/web/favicon.ico"):
         assert (target / name).stat().st_size > 0, name
     manifest = json.loads((home / ".local/share/vulkan/implicit_layer.d/streamframe.json").read_text())["layer"]
     assert manifest["library_path"] == str(target / "layer" / "libvrcap.so")

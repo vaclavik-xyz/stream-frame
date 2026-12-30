@@ -87,8 +87,16 @@
 
   #msg { position:fixed; left:50%; bottom:calc(22px + env(safe-area-inset-bottom)); transform:translateX(-50%);
     padding:7px 13px; border-radius:999px; background:var(--glass); border:1px solid var(--stroke);
-    backdrop-filter:blur(10px); font-size:12.5px; color:var(--dim); pointer-events:none; white-space:nowrap; }
+    backdrop-filter:blur(10px); font-size:12.5px; line-height:1.4; color:var(--dim); pointer-events:none;
+    white-space:nowrap; }
   #msg:empty { display:none; }
+  #doze { position:fixed; z-index:6; left:50%; top:50%; transform:translate(-50%,-50%); width:min(320px, calc(100vw - 48px));
+          text-align:center; color:var(--dim); font-size:14px; line-height:1.5; }
+  #doze p { margin:0 0 16px; }
+  #doze button { font:500 14px/1 inherit; padding:14px 20px; border-radius:12px; cursor:pointer; color:var(--fg);
+                 background:rgba(20,24,28,.85); border:1px solid var(--stroke-hi); }
+  #doze[hidden] { display:none; }
+  body.dozing #chips { display:none; }
 
   #hud { position:fixed; left:12px; top:calc(12px + env(safe-area-inset-top)); padding:9px 12px;
     border-radius:12px; background:var(--glass); border:1px solid var(--stroke); box-shadow:var(--shadow);
@@ -292,6 +300,8 @@
 <div id="stale"><svg class="ico"><use href="#i-alert"/></svg><span id="stale-text"></span></div>
 <div id="toast" role="status" aria-live="polite"><svg class="ico"><use href="#i-scissors"/></svg><span id="toast-text"></span><a id="toast-link" hidden>save</a></div>
 <div id="msg">connecting…</div>
+<div id="doze" role="status" hidden><p>Nobody wears the headset, so the stream rests. It is back when somebody puts it on.</p>
+  <button id="wake">show it anyway</button></div>
 <div id="hud"></div>
 <div id="film"></div>
 <div id="chips">
@@ -403,6 +413,10 @@
 
   let lastTime = -1, lastMove = Date.now(), restarts = 0, restarting = false;
   let resting = false;                       // let go of the stream because nobody is looking
+  let dozing = false;                        // the headset let go of it, because nobody wears it
+  let woken = 0;                             // when it was: an answer from before must not undo it
+  let person = false;                        // the next connection is somebody's wish, not a reconnect
+  const asPerson = () => { const p = person; person = false; return p ? "?person=1" : ""; };
   let calmRtt = null;                        // the round trip when nothing is queueing
   let status = null, live = null, slowWhy = "", route = null;
   const net = { ms: null, rtt: null, jitter: null, via: "", lost: 0 };
@@ -415,20 +429,20 @@
   function attachHls() {
     restarting = false;
     v.srcObject = null;
-    v.src = qs("live.m3u8?t=" + Date.now());
+    v.src = qs("live.m3u8?" + (asPerson() ? "person=1&" : "") + "t=" + Date.now());
     lastMove = Date.now(); lastTime = -1;
     const p = v.play();
     if (p && p.catch) p.catch((e) => { if (e.name === "NotAllowedError") say("tap the video to start"); });
   }
 
   function restartHls(why) {
-    if (restarting || resting) return;
+    if (restarting || resting || dozing) return;
     restarting = true; restarts++;
     say("reconnecting (" + why + ")…");
     beacon(why + " restarts=" + restarts);
     try { v.pause(); } catch (e) {}
     v.removeAttribute("src"); v.load();
-    setTimeout(() => { if (mode === "hls" && !resting) attachHls(); else restarting = false; },
+    setTimeout(() => { if (mode === "hls" && !resting && !dozing) attachHls(); else restarting = false; },
                400 + Math.min(restarts * 300, 2500));
   }
 
@@ -488,10 +502,12 @@
           () => pc.iceGatheringState === "complete" && res()))]);
       }
       let res;
+      const wish = asPerson();
       for (const until = Date.now() + patience; ;) {    // the encoder may still be waking up
-        res = await fetch(qs("whep"), { method: "POST", headers: { "Content-Type": "application/sdp" },
+        res = await fetch(qs("whep" + wish), { method: "POST", headers: { "Content-Type": "application/sdp" },
                                         body: pc.localDescription.sdp });
         if (res.ok) break;
+        if (res.status === 503) { doze(true); throw new Error("the headset rests"); }
         if (Date.now() > until || [400, 401, 403, 502].includes(res.status)) throw new Error("server says " + res.status);
         await sleep(500);
       }
@@ -569,7 +585,7 @@
 
   // stuck on the slow path without having asked for it: look for a way back
   setInterval(async () => {
-    if (mode !== "hls" || wantHls || !canRtc || resting) return;
+    if (mode !== "hls" || wantHls || !canRtc || resting || dozing) return;
     const turn = ++connecting;
     try {
       const s = await openRtc(0);                         // resolves on a decoded frame, so no black flash
@@ -709,6 +725,29 @@
     v.srcObject = null; v.removeAttribute("src"); v.load();
     if (es) { es.close(); es = null; }                    // every request wakes the encoder, this one included
   }
+  // The other way round: the page is looked at, but nobody wears the headset, and it stopped the stream. Keep
+  // asking how things are, which wakes nothing, and be back when it is.
+  const wakeBtn = document.getElementById("wake");
+  function doze(on) {
+    if (on === dozing) return;
+    dozing = on;
+    document.getElementById("doze").hidden = !on;
+    document.body.classList.toggle("dozing", on);
+    connecting++; restarting = false;
+    if (on) {
+      const old = live; live = null; closeRtc(old);
+      try { v.pause(); } catch (e) {}
+      v.srcObject = null; v.removeAttribute("src"); v.load();
+      say("");
+      showStale(""); renderChips();
+      return;
+    }
+    net.seen = lastMove = Date.now();
+    if (resting) return;
+    if (mode === "hls") attachHls(); else startWebrtc();
+  }
+  wakeBtn.onclick = () => { person = true; woken = Date.now(); doze(false); };
+
   setInterval(() => {
     if (!document.hidden) { hiddenSince = 0; return; }
     hiddenSince = hiddenSince || Date.now();
@@ -718,6 +757,8 @@
     net.seen = lastMove = Date.now();                     // no picture was expected while hidden
     if (document.hidden || !resting) return;
     resting = restarting = false; hiddenSince = 0;
+    person = true; woken = Date.now();
+    if (dozing) { doze(false); pollStatus(); return; }
     if (mode === "hls") attachHls(); else startWebrtc();
     if (gazeOn) gazeSet(true);
     pollStatus(); refreshRoute();
@@ -736,6 +777,8 @@
     if (resting) return;                                  // asking would keep the encoder awake
     fetch(qs("status?watching=1&t=" + Date.now())).then((r) => r.json()).then((j) => {
       status = j;
+      if (!!j.resting !== dozing && Date.now() - woken > 6000) doze(!!j.resting);
+      if (dozing) { renderHud(); renderChips(); return; }
       // capture starts with the first viewer, so one empty answer means nothing yet
       still = j.fps < 5 ? still + 1 : 0;
       if (still > 1) say("VR is not rendering — put the headset on or start a game");
