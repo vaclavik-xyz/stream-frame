@@ -43,6 +43,11 @@ static int seen(Rot head, Rot view, const double d[3], int w, int h, double t, d
     return 1;
 }
 
+static double turned(Rot a, Rot b) {
+    Rot r = rot_mul(rot_back(a), b);
+    return acos(fmax(-1, fmin(1, (r.m[0][0] + r.m[1][1] + r.m[2][2] - 1) / 2)));
+}
+
 static double spread(double hz, double shake, double turn, double *lag) {
     Steady s = steady_new((Flat){&F, 0, 1920, 1080, tan(40 * DEG)}, hz, 1);
     double aim, up_, roll_;
@@ -102,6 +107,26 @@ int main(void) {
     printf("in a turn of 60 deg/s: %.1f px, %.1f deg behind\n", calm, lag / DEG);
     OK(lag <= LIMIT + 1e-6 && calm < raw / 2, "a turn is not followed well");
     spread(.35, 25 * DEG, 200 * DEG, &lag);                          /* wild: no corner may leave the lens (checked inside) */
+
+    /* lying down: on the side the picture is level like in any other position, and neither passing the vertical
+       nor turning upside down makes it flip. shown: how far the picture turns from one frame to the next,
+       beyond what the head did */
+    for (int kind = 0; kind < 3; ++kind) {
+        Steady z = steady_new(flat, .35, 1);
+        Rot shown = {{{0}}}, was = shown;
+        double worst = 0, end = 0;
+        for (int i = 0; i < 1200; ++i) {
+            const double k = i / 1200., w = .6 * DEG * sin(i * .2);
+            Rot h = kind == 0 ? rot_angles(w, w, 90 * DEG * fmin(1, 3 * k)) : kind == 1 ? rot_angles(w, w, 200 * DEG * k) : rot_angles(0, (30 + 110 * k) * DEG + w, 0);
+            quat_of(h, q);
+            Rot now = rot_mul(h, steady_view(&z, q, 1 + (uint64_t)i * 16666667ull));
+            if (i > 5) worst = fmax(worst, turned(shown, now) - turned(was, h));
+            shown = now; was = h;
+        }
+        angles_of(shown, &y, &p, &end);
+        OK(worst < 3 * DEG, "lying down %d: the picture jumps by %.1f deg", kind, worst / DEG);
+        if (!kind) OK(fabs(end) < 1 * DEG, "on the side the horizon leans by %.1f deg", end / DEG);
+    }
 
     /* picked up, put down, tracking lost and found: the pose jumps anywhere, even to nonsense. The view has to
        be back on the head within a second, and working it out must not take longer than usual. It once blew up

@@ -14,7 +14,11 @@ Restart=always
 RestartSec=3
 # give the encoder time to finish the segment and exit cleanly
 KillSignal=SIGTERM
-TimeoutStopSec=10
+TimeoutStopSec=20
+# Only the daemon itself. It ends its helpers, and those that talk to SteamVR must never get a SIGKILL: they
+# share locks with its server, and one that dies holding one takes SteamVR down. They leave by themselves when
+# the daemon is gone (native/openvr_min.h).
+KillMode=process
 
 [Install]
 WantedBy=default.target

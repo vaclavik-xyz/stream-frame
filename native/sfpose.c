@@ -152,6 +152,7 @@ int main(int argc, char **argv) {
             f->activity = g_sys->GetTrackedDeviceActivityLevel(0);
             f->beat_ns = t;
             if (vr_quitting(g_sys)) { g_stop = 1; rc = 7; }
+            if (vr_orphan()) g_stop = 1;
         }
         next += 2000000;                                               // 500 Hz, about what the tracking delivers
         if (next < t) next = t;
