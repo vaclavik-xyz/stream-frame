@@ -193,6 +193,10 @@ class _Server(http.server.ThreadingHTTPServer):
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = "127.0.0.1", self.server_address[1]
 
+    def handle_error(self, request, client_address) -> None:
+        if not isinstance(sys.exc_info()[1], ConnectionError):           # a window that was closed takes no answer
+            super().handle_error(request, client_address)
+
 
 def _serve(desk: Desk, secret: str, seen: threading.Event) -> _Server:
     class Handler(http.server.BaseHTTPRequestHandler):
