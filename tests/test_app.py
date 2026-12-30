@@ -125,7 +125,9 @@ def test_the_token_never_shows_in_the_headset(monkeypatch, box):
     monkeypatch.setattr(app, "token", lambda: "s3cret")
     ui = Answers()
     app.show_address(ui)
-    assert "is protected" in ui.told[0][1] and "s3cret" not in str(ui.told) and not ui.pictures
+    monkeypatch.setattr(app, "addresses", lambda: [])                 # and without a network the same
+    app.show_address(ui)
+    assert all("is protected" in text for _, text in ui.told) and "s3cret" not in str(ui.told) and not ui.pictures
 
 
 @pytest.mark.skipif(not Path("/proc/self/environ").exists(), reason="needs /proc")

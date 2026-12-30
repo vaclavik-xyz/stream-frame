@@ -197,13 +197,14 @@ def version(folder: Path) -> str:
 def show_address(ui: Windows, first: str = "") -> None:
     where = addresses()
     name = f"http://{socket.gethostname().split('.')[0]}.local:{port()}/"
+    # never the token itself: this window is in the headset, and so in the stream for everybody to read
+    protected = "\n\nThe page is protected. Add ?token= and your token to the address there." if token() else ""
     if not where:
-        ui.tell(first + f"This headset has no network right now. Once it has one, open {name} on another device.")
+        ui.tell(first + f"This headset has no network right now. Once it has one, open {name} on another device." + protected)
         return
     text = f"{first}Open this address on a TV, phone or computer in the same network:\n\n{where[0]}\n\nOr by name: {name}\n\n"
-    if token():
-        # never the token itself: this window is in the headset, and so in the stream for everybody to read
-        ui.tell(text + "The page is protected. Add ?token= and your token to the address there.")
+    if protected:
+        ui.tell(text.rstrip() + protected)
         return
     ui.tell(text + "The next window has it as a code for the camera of a phone.")
     with contextlib.suppress(ValueError):                 # a token can be longer than a code holds
