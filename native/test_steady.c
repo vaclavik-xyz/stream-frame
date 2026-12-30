@@ -107,6 +107,19 @@ int main(void) {
        be back on the head within a second, and working it out must not take longer than usual. It once blew up
        here and spun for over a minute, with no picture for anybody */
     Steady j = steady_new(flat, .35, 1);
+    for (int up = 0; up < 2; ++up) for (int far = 0; far < 2; ++far) {
+        const double by = (far ? 40 : 5) * DEG;
+        double y0, p0, y1, p1, r1;
+        j = steady_new(flat, .35, 1);
+        quat_of(rot_angles(0, 0, 0), q);
+        for (int i = 0; i < 100; ++i) steady_view(&j, q, 1 + (uint64_t)i * 12500000ull);
+        quat_of(rot_angles(up ? 0 : by, up ? by : 0, 0), q);
+        angles_of(rot_mul(rot_quat(q), j.aim), &y0, &p0, &r1);
+        angles_of(rot_mul(rot_quat(q), steady_view(&j, q, 1 + 100 * 12500000ull)), &y1, &p1, &r1);
+        const double off = up ? fabs(p1 - p0) : fabs(wrap(y1 - y0));
+        OK(far ? off < 1e-6 : off > 3 * DEG, "%s by %.0f deg: %.2f deg behind", up ? "up" : "left", by / DEG, off / DEG);
+    }
+    j = steady_new(flat, .35, 1);
     const clock_t began = clock();
     uint32_t seed = 1;
     for (int i = 0; i < 40000; ++i) {

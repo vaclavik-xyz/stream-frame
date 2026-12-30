@@ -562,7 +562,7 @@
   const NAMES = { lan: "same network", hotspot: "headset hotspot", usb: "USB cable", local: "this machine", tailnet: "Tailscale" };
   const refreshRoute = () => fetch(qs("api/route")).then((r) => (r.ok ? r.json() : null))
     .then((r) => { route = r || route; }).catch(() => {});
-  refreshRoute(); setInterval(refreshRoute, 20000);
+  refreshRoute(); setInterval(() => { if (!resting) refreshRoute(); }, 20000);
 
   function describeRoute() {
     let kind = "", relay = "", direct = null;
@@ -686,6 +686,7 @@
     const old = live; live = null; closeRtc(old);
     try { v.pause(); } catch (e) {}
     v.srcObject = null; v.removeAttribute("src"); v.load();
+    if (es) { es.close(); es = null; }                    // every request wakes the encoder, this one included
   }
   setInterval(() => {
     if (!document.hidden) { hiddenSince = 0; return; }
@@ -697,6 +698,7 @@
     if (document.hidden || !resting) return;
     resting = restarting = false; hiddenSince = 0;
     if (mode === "hls") attachHls(); else startWebrtc();
+    if (gazeOn) gazeSet(true);
     pollStatus(); refreshRoute();
   });
 
