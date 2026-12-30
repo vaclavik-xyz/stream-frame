@@ -514,7 +514,7 @@ class Encoder:
         self._heard: tuple = (None, None)     # sound source and microphone of the running session
         self._heard_next: tuple | None = None
         self._encoder_name = ""
-        self.quality = quality.Quality()
+        self.quality = quality.Quality(say=log)
         want = cfg.want
         if want == "auto":
             # a ring somewhere else belongs to a test or to another machine's setup: leave the real layer alone

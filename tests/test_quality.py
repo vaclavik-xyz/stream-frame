@@ -373,3 +373,13 @@ def test_losses_without_a_cut_before_them_are_no_aftermath():
         b.now += 1
         b.q.report("a", {"loss": 0.2, "kbps": 15_000}, sending=b.q.bitrate(10_000_000))
     assert b.q.bitrate(10_000_000) < 4_000_000
+
+
+def test_the_log_says_why():
+    said, now = [], [100.0]
+    q = quality.Quality(lambda: now[0], said.append)
+    q.bitrate(10_000_000)
+    q.report("a", {"loss": 0.3, "kbps": 5000, "queue_ms": 400}, sending=10_000_000)
+    q.report("a", {"loss": 0.3, "kbps": 5000}, sending=3_000_000)                      # nothing changed, nothing said
+    assert len(said) == 1
+    assert "30 % lost, 400 ms late, 5.0 of 10.0 Mbit/s arrived; 10.0 -> 3.0 Mbit/s, too much" in said[0]

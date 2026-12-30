@@ -57,7 +57,8 @@ def pixel_rate(step: tuple[int, int]) -> int:
 
 
 class Quality:
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.monotonic, say=None):
+        self._say = say or (lambda text: None)     # why the picture got worse has to be in the log
         self._clock, self._lock = clock, threading.Lock()
         self._seen: dict[str, tuple[float, bool]] = {}
         self._factor = 1.0          # share of the wanted bitrate the connections take
@@ -146,7 +147,10 @@ class Quality:
                 # In a choked second a browser counts less than the link carries, so what went well before weighs
                 # more. When the link did get weaker, the cut takes that proof away and the next time shows it.
                 carried = max(arrived / sending * self._factor, 1.1 * self._proven) if share < 0.67 else None
+                before = self._factor
                 self._cut(now, "weak connection", share if lasting else 0.67, lasting, relapse, carried)
+                if self._factor < before:
+                    self._explain(report, sending, before, lasting)
             elif not any(b for _, b in self._seen.values()):
                 if self._well_since is None:
                     self._well_since = now
@@ -159,6 +163,16 @@ class Quality:
                     self._raise(now)
                 elif held >= SETTLED:
                     self._wall, self._failures = None, 0
+
+    def _explain(self, report: dict, sending: int, before: float, lasting: bool) -> None:
+        def mbit(share: float) -> str:
+            return f"{share * self._wanted / 1e6:.1f}"
+        why = [f"{self._number(report, 'loss') * 100:.0f} % lost"] if self._number(report, "loss") > 0.03 else []
+        why += [f"{self._number(report, 'queue_ms'):.0f} ms late"] if self._number(report, "queue_ms") > 150 else []
+        why += ["the picture froze"] if self._number(report, "freezes") > 0 else []
+        limit = f", limit near {mbit(self._wall[0])}, next try in {RETRY_WALL[self._failures]:.0f} s" if lasting and self._wall else ""
+        self._say(f"connection: {', '.join(why)}, {self._number(report, 'kbps') / 1000:.1f} of {sending / 1e6:.1f} Mbit/s arrived; "
+                  f"{mbit(before)} -> {mbit(self._factor)} Mbit/s, {'too much' if lasting else 'a hiccup so far'}{limit}")
 
     def too_slow(self) -> None:
         """The encoder itself cannot keep up. Stays until the stream stops: nothing says it got better."""
