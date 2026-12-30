@@ -4,18 +4,26 @@ Tested on a Steam Frame (SteamOS, ARM64) and on x86_64 Linux with SteamVR. Requi
 
 - Python 3.9+ (no third-party packages)
 - `ffmpeg` with libx264
-- a C compiler + Vulkan headers (`vulkan/vulkan.h`, `vulkan/vk_layer.h`)
+- only to build from source: a C compiler, `make` and Vulkan headers (`vulkan/vulkan.h`, `vulkan/vk_layer.h`)
 - SteamVR/SteamVR-compatible compositor **started by systemd** (`steamvr.service`), so the layer can be
   enabled through a drop-in
 
 ## One shot
 
+Download the archive for your machine from the
+[releases page](https://github.com/vaclavik-xyz/stream-frame/releases): `linux-arm64` for a Steam Frame,
+`linux-amd64` for a PC. Nothing gets compiled.
+
 ```bash
-git clone https://github.com/<you>/stream-frame && cd stream-frame
+sha256sum -c stream-frame-*.tar.gz.sha256      # optional
+tar xzf stream-frame-*.tar.gz && cd stream-frame-*/
 ./scripts/install.sh              # add --dry-run to see the plan first
 ```
 
-The script builds the layer, installs everything into `~/stream-frame`, registers the layer manifest in
+From a checkout the same script builds everything first. To update, run it again from the newer version and
+restart SteamVR once.
+
+The script installs everything into `~/stream-frame`, registers the layer manifest in
 `~/.local/share/vulkan/implicit_layer.d/streamframe.json`, writes
 `~/.config/systemd/user/steamvr.service.d/50-streamframe.conf` to switch capture on, downloads MediaMTX for
 your architecture, installs both user units and enables them.

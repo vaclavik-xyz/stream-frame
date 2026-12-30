@@ -15,7 +15,6 @@ RestartSec=3
 # give the encoder time to finish the segment and exit cleanly
 KillSignal=SIGTERM
 TimeoutStopSec=10
-Environment=STREAMFRAME_IDLE=120
 
 [Install]
 WantedBy=default.target

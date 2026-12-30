@@ -25,6 +25,11 @@ own uplink to the PC.
 
 ## Joining
 
+**Try the ordinary Wi-Fi first.** This access point is meant for the link to a PC: hidden, and on 6 GHz only.
+An iPhone 17 Pro Max with the right code answered "unable to join the network" (2026-12-30), and the headset
+logged no attempt from it, so the phone most likely never found the network. We only read the access point's
+settings; changing them is up to SteamOS.
+
 Open the player and press `p` (or the phone in the toolbar, or **Phone → show the code for a phone** in the
 settings), then choose **headset hotspot**. Two codes appear:
 
@@ -52,7 +57,8 @@ gets — no hard-coded `10.35.78.x` anywhere.
 
 6 GHz is newer than most hardware. iPhone 15 Pro and later, Wi-Fi 6E/7 laptops and the Steam Deck OLED
 can see it. An older iPhone, a Steam Deck LCD, or anything Wi-Fi 5 **cannot**, because the AP is not
-transmitting on a band those radios have.
+transmitting on a band those radios have. Having the radio does not guarantee that a phone
+finds a hidden network on it: see [Joining](#joining).
 
 That is a SteamOS decision, not this project's, and it is not fixable from the player: putting the AP on
 5 GHz would put it on the same channel as the station link, and the two would then share airtime

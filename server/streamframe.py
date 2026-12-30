@@ -57,7 +57,7 @@ from gaze import EyeSource, GazeRecorder
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-VERSION = "0.1.0"   # keep in step with the top of CHANGELOG.md
+VERSION = "0.2.0"   # keep in step with the top of CHANGELOG.md
 
 # ring buffer written by the Vulkan layer (see docs/architecture.md)
 HDR = 64
@@ -209,7 +209,7 @@ class Config:
     hls_time: int = 1
     hls_window: int = 16
     clip_window: float = 90.0          # seconds of history kept aside so a clip can reach back
-    idle: float = 120.0
+    idle: float = 30.0                 # seconds without a viewer; starting again takes about one
     audio: str = ""                    # "" = off, "auto" = default sink monitor, or a pulse source
     rtsp_url: str | None = "rtsp://127.0.0.1:8554/vr"
     mediamtx_api: str = "http://127.0.0.1:9997"
@@ -1278,7 +1278,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     # -- helpers ------------------------------------------------------------
     def end_headers(self):
-        path = urlparse(self.path).path
+        # a request line that is not HTTP is answered before there is a path
+        path = urlparse(getattr(self, "path", "")).path
         if path.endswith(".m3u8") or path.endswith(".ts") or path in ("/", "/index.html"):
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
             self.send_header("Pragma", "no-cache")
@@ -2077,7 +2078,7 @@ def build_config(argv=None) -> Config:
     ap.add_argument("--hls-window", type=int, default=16)
     ap.add_argument("--clip-window", type=float, default=float(_env("CLIP_WINDOW", 90) or 90),
                     help="seconds of recent stream kept aside for /api/clip; 0 turns it off")
-    ap.add_argument("--idle", type=float, default=float(_env("IDLE", 120)))
+    ap.add_argument("--idle", type=float, default=float(_env("IDLE", 30)))
     ap.add_argument("--audio", default=_env("AUDIO", ""),
                     help='system audio to mux in: "auto" (default sink monitor), a pulse source '
                          'name, a file, or "lavfi:<graph>" for a synthetic tone')

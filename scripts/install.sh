@@ -28,9 +28,28 @@ say() { echo "==> $*"; }
 esc() { printf '%s' "$1" | sed 's/[&|\\]/\\&/g'; }
 PYTHON_BIN="$(command -v python3 || true)"
 
+# The version everything was measured with. "Latest" would let somebody else's release break this install.
+# To update: change both, from checksums.sha256 of the release, and run scripts/latency_bench.py.
+MTX_VERSION=v1.21.3
+declare -A MTX_SHA256=(
+  [arm64]=27f038237cb5f77a724f6afc58eca2798f2bc4edf9989895631a80eeb41a4fe2
+  [amd64]=0a2ea7eba96023631efa1bea7804823a9145b043b6646a8a05798d4ac24ed635
+)
+
+# A downloaded package brings its binaries; a checkout builds them.
+NEED="python3 ffmpeg cc make curl"
+if [[ -f "$REPO/PREBUILT" ]]; then
+  NEED="python3 ffmpeg curl"
+  BUILT_FOR="$(sed -n 's/^arch=//p' "$REPO/PREBUILT")"
+  if [[ "$BUILT_FOR" != "$(uname -m)" ]]; then
+    echo "this package is for $BUILT_FOR, and this machine is $(uname -m): download the other one" >&2
+    exit 1
+  fi
+fi
+
 say "checking prerequisites"
 missing=0
-for bin in python3 ffmpeg cc curl; do
+for bin in $NEED; do
   if ! command -v "$bin" >/dev/null 2>&1; then
     echo "  missing: $bin" >&2; missing=1
   fi
@@ -44,11 +63,14 @@ for old in vrcap vrcap2 vrcap3; do
   fi
 done
 
-say "building the Vulkan layer"
-run make -C "$REPO" layer
-
-say "building the hardware encoder helper"
-run make -C "$REPO" sfenc || echo "  ! not built — the CPU will encode instead, at about ten times the cost" >&2
+if [[ -f "$REPO/PREBUILT" ]]; then
+  say "using the binaries of this package ($(sed -n 's/^version=//p' "$REPO/PREBUILT"))"
+else
+  say "building the Vulkan layer"
+  run make -C "$REPO" layer
+  say "building the hardware encoder helper"
+  run make -C "$REPO" sfenc || echo "  ! not built — the CPU will encode instead, at about ten times the cost" >&2
+fi
 
 say "installing to $PREFIX"
 run install -d "$PREFIX/bin" "$PREFIX/layer" "$PREFIX/config" "$PREFIX/server/web"
@@ -116,23 +138,27 @@ if [[ $WITH_MEDIAMTX -eq 1 ]]; then
     x86_64|amd64)  ARCH=amd64 ;;
     *) echo "  unsupported arch $(uname -m)" >&2; ARCH="" ;;
   esac
-  # a rate-limited or offline API used to abort the whole install under `set -e`
-  VER=""
-  if [[ $DRY -eq 0 ]]; then
-    VER="$(curl -fsSL https://api.github.com/repos/bluenviron/mediamtx/releases/latest 2>/dev/null \
-           | grep -o '"tag_name": *"v[^"]*' | head -1 | cut -d'"' -f4 || true)"
-  fi
-  if [[ -n "${ARCH:-}" && -n "$VER" ]]; then
-    TMP="$(mktemp -d)"
-    URL="https://github.com/bluenviron/mediamtx/releases/download/${VER}/mediamtx_${VER}_linux_${ARCH}.tar.gz"
-    run curl -fsSL "$URL" -o "$TMP/mediamtx.tgz"
-    if [[ $DRY -eq 0 ]]; then
-      tar xzf "$TMP/mediamtx.tgz" -C "$TMP" mediamtx
-      install -m 755 "$TMP/mediamtx" "$PREFIX/bin/mediamtx"
+  if [[ "$("$PREFIX/bin/mediamtx" --version 2>/dev/null || true)" == "$MTX_VERSION" ]]; then
+    echo "  $MTX_VERSION is already here"
+  elif [[ -n "$ARCH" ]]; then
+    URL="https://github.com/bluenviron/mediamtx/releases/download/$MTX_VERSION/mediamtx_${MTX_VERSION}_linux_$ARCH.tar.gz"
+    if [[ $DRY -eq 1 ]]; then
+      echo "  + download $URL, check its sha256, install it"
+    else
+      TMP="$(mktemp -d)"
+      # nothing half-downloaded or altered gets installed, and a failure leaves an older copy in place
+      if curl -fsSL "$URL" -o "$TMP/mediamtx.tgz" &&
+         echo "${MTX_SHA256[$ARCH]}  $TMP/mediamtx.tgz" | sha256sum -c --status -; then
+        tar xzf "$TMP/mediamtx.tgz" -C "$TMP" mediamtx
+        install -m 755 "$TMP/mediamtx" "$PREFIX/bin/mediamtx"
+      else
+        echo "  ! MediaMTX $MTX_VERSION could not be downloaded, or is not the file it should be" >&2
+      fi
       rm -rf "$TMP"
     fi
-  else
-    echo "  ! could not resolve MediaMTX release; skipping (HLS will still work)" >&2
+  fi
+  if [[ $DRY -eq 0 && ! -x "$PREFIX/bin/mediamtx" ]]; then
+    echo "  ! no MediaMTX: the picture will be 2-3 s late (HLS). Run this again to retry." >&2
     WITH_MEDIAMTX=0
   fi
 fi
@@ -159,6 +185,9 @@ fi
 run systemctl --user daemon-reload
 run systemctl --user enable streamframe.service
 [[ $WITH_MEDIAMTX -eq 1 ]] && run systemctl --user enable mediamtx.service
+# an update: whatever is running now still runs the old files. Stopped services stay stopped.
+run systemctl --user try-restart streamframe.service
+[[ $WITH_MEDIAMTX -eq 1 ]] && run systemctl --user try-restart mediamtx.service
 
 cat <<EOF
 

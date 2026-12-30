@@ -47,7 +47,7 @@ The numbers come from `scripts/latency_bench.py`, which reads a clock out of the
 - **No app, no capture card, no driver patch.** One implicit Vulkan layer + one Python file — or, if you
   do not want to install anything, `--source v4l2:/dev/video99` reads SteamVR's own headset view instead.
 - **On demand.** Nothing is encoded while nobody watches; the first HTTP request starts ffmpeg,
-  120 s of silence stops it. Connecting over RTSP wakes it through `runOnDemand`.
+  30 s without a viewer stop it. Connecting over RTSP wakes it through `runOnDemand`.
 - **Supervised encoder.** an encoder dying is a 0.3 s freeze, not a dead stream: automatic restart,
   segment numbering preserved so players do not see a discontinuity.
 - **Flat picture for a TV.** The left eye's fish-eye image is unwarped to 16:9 (`mono-flat`), because a
@@ -115,7 +115,8 @@ SteamVR already mirrors (which is what you want on a TV anyway). Test it first w
 ## Quick start
 
 ```bash
-git clone https://github.com/vaclavik-xyz/stream-frame && cd stream-frame
+# on the headset: download stream-frame-<version>-linux-arm64.tar.gz from the releases page, then
+tar xzf stream-frame-*-linux-arm64.tar.gz && cd stream-frame-*/
 ./scripts/install.sh          # --dry-run first if you like
 systemctl --user restart steamvr.service     # layer is picked up at compositor start
 systemctl --user start streamframe.service mediamtx.service
@@ -144,7 +145,7 @@ locally: poking the panel in dev cannot restart the stream someone is watching.
 | `/` | player page: WebRTC on every device, HLS as fallback or with `#hls`, stats with `t`, fullscreen with `f` |
 | `/live.m3u8`, `/liveN.ts` | HLS playlist and segments (segments honour single `Range` requests) |
 | `/status` | JSON: capture fps, encoder state, restarts, bitrate, layout, viewers, gaze rate and age |
-| `/healthz` | `{"ok":true,"version":"0.1.0"}` while the daemon lives |
+| `/healthz` | `{"ok":true,"version":"0.2.0"}` while the daemon lives |
 | `/wake` | starts the encoder; unauthenticated so MediaMTX `runOnDemand` can use it |
 | `/gaze` | JSON: latest gaze sample (degrees, lid values, placement in the frame) and reader health |
 | `/gaze.sse` | the same as server-sent events, one event per new estimate — `curl -N …/gaze.sse` |
@@ -168,7 +169,7 @@ curl -s http://<host>:8101/status | python3 -m json.tool
 --layout mono-flat|mono-round|stereo|mono-flat-right   what to send to the TV (default mono-flat)
 --vf "<ffmpeg filter>"                                bypass the presets entirely
 --bitrate 4M          --fps 60          --preset ultrafast
---hls-time 1          --hls-window 16   --idle 120   --encoder auto|x264
+--hls-time 1          --hls-window 16   --idle 30    --encoder auto|x264
 --rtsp-url rtsp://127.0.0.1:8554/vr    ('' = HLS only)
 --audio auto                                   mux system audio (AAC + Opus; default: off)
 --version                                      print the version and exit

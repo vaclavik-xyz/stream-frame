@@ -6,6 +6,27 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-29
+
+Updating from 0.1.0: run the installer and restart SteamVR once.
+
+### Added
+- Ready-made archives for arm64 and x86_64: installing needs no compiler any more.
+- The player page can be driven without a mouse: the d-pad walks a selection across the toolbar,
+  A presses, B steps back, up/down is volume, X clips. The 8BitDo Pro 2 on the Deck is seen twice
+  (itself and Steam's virtual pad), so presses are latched per action, and the poll is
+  paced by a worker because a throttled overlay tab loses quick taps between timer ticks.
+- B is not bound on purpose — in Steam's overlay browser it closes the page — so stepping back sits
+  on View / LB, and the d-pad walks the settings panel's fields while that panel is open.
+- `deck-stream.sh start` now follows the session it is in: in Game Mode it opens the player page in
+  Steam's own overlay browser (`steam://openurl/…`, HLS, no session switch), on the desktop it plays
+  RTSP in mpv. `--browser` / `--mpv` force either route, and `status` reports which one is live by
+  looking for the Deck's connection to port 8101.
+- Brand mark, app icon, favicon and a 1200×630 social preview (`docs/img/brand/`). The mark is one
+  continuous ribbon around the visor rim — vector, so it holds from 16 px to print.
+- `/favicon.ico`, `/icon.svg` and `/apple-touch-icon.png` are served without a token, like `qr.js`:
+  browsers and iOS request them unprompted, and a 401 there just leaves a blank tab icon.
+
 ### Changed
 - **The capture layer no longer slows the compositor.** Time inside its present call fell from 3.6 ms to
   0.06 ms per frame, and to nothing while nobody watches. It reads from cached memory, copies on a thread of
@@ -23,6 +44,9 @@ All notable changes to this project are documented here. The format follows
 - The Steam Frame's video chip encodes (`bin/sfenc`): 0.27 CPU cores instead of 1.45. x264 takes over where
   it cannot. `--encoder x264` turns it off.
 - The player shows the real delay and the route, explains a fallback to HLS, and leaves HLS by itself.
+- Everything stops 30 s after the last viewer instead of two minutes. A unit file from 0.1.0 may still set
+  `STREAMFRAME_IDLE=120`; the installer replaces it.
+- The installer takes one tested version of MediaMTX and checks it, instead of whatever is newest.
 - HLS segments are 1 s long: 2-3 s behind instead of 6.
 - The WebRTC handshake moved to `http://<host>:8101/whep`; port 8889 is on loopback now. Remove an old
   `--webrtc-url` / `STREAMFRAME_WEBRTC` that points at the headset: it is only for MediaMTX elsewhere. **Media needs port
@@ -35,6 +59,7 @@ All notable changes to this project are documented here. The format follows
   a viewer's browser.
 
 ### Fixed
+- A request that is not HTTP no longer fills the log with a traceback.
 - A fresh install captured nothing: the layer waited for `VRSTREAM_CAP`, the installer set `STREAMFRAME_CAP`.
 - A missing sound device stopped the picture as well.
 - A capture ring that changed its size was fed to the encoder as noise.
@@ -45,22 +70,6 @@ All notable changes to this project are documented here. The format follows
 - The capture layer read its on/off flag from `VRSTREAM_CAP_` — suffix concatenation on an empty
   suffix — so a unit exporting `VRSTREAM_CAP=1` was silently `capture=off`: no ring, no picture,
   no error. The bare name is now read as the bare name.
-
-### Added
-- The player page can be driven without a mouse: the d-pad walks a selection across the toolbar,
-  A presses, B steps back, up/down is volume, X clips. The 8BitDo Pro 2 on the Deck is seen twice
-  (itself and Steam's virtual pad), so presses are latched per action, and the poll is
-  paced by a worker because a throttled overlay tab loses quick taps between timer ticks.
-- B is not bound on purpose — in Steam's overlay browser it closes the page — so stepping back sits
-  on View / LB, and the d-pad walks the settings panel's fields while that panel is open.
-- `deck-stream.sh start` now follows the session it is in: in Game Mode it opens the player page in
-  Steam's own overlay browser (`steam://openurl/…`, HLS, no session switch), on the desktop it plays
-  RTSP in mpv. `--browser` / `--mpv` force either route, and `status` reports which one is live by
-  looking for the Deck's connection to port 8101.
-- Brand mark, app icon, favicon and a 1200×630 social preview (`docs/img/brand/`). The mark is one
-  continuous ribbon around the visor rim — vector, so it holds from 16 px to print.
-- `/favicon.ico`, `/icon.svg` and `/apple-touch-icon.png` are served without a token, like `qr.js`:
-  browsers and iOS request them unprompted, and a 401 there just leaves a blank tab icon.
 
 ## [0.1.0] - 2026-11-01
 
@@ -135,4 +144,5 @@ sound on another screen, over the network, with no capture card.
   the Vulkan loader; troubleshooting now explains how to spot it in
   `/proc/<pid>/maps`.
 
+[0.2.0]: https://github.com/vaclavik-xyz/stream-frame/releases/tag/v0.2.0
 [0.1.0]: https://github.com/vaclavik-xyz/stream-frame/releases/tag/v0.1.0
