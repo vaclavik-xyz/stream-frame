@@ -97,7 +97,7 @@ static void angles_of(Rot r, double *yaw, double *pitch, double *roll) {
 
 // ---------------------------------------------------------------------------- view -> panel
 
-// Direction in head axes -> place on this eye's panel, 0..1. Outside of what the lens shows: 0.
+// Direction in head axes -> place on this eye's panel, 0..1. Outside of what an application draws for it: 0.
 static int lens_place(const PoseFile *f, int eye, double hx, double hy, double hz, float *u, float *v) {
     const float *raw = f->raw[eye], *e = f->turn[eye];
     double x = e[0] * hx + e[3] * hy + e[6] * hz, y = e[1] * hx + e[4] * hy + e[7] * hz, z = e[2] * hx + e[5] * hy + e[8] * hz;
@@ -111,7 +111,7 @@ static int lens_place(const PoseFile *f, int eye, double hx, double hy, double h
     const float (*g)[LENS_N][2] = f->lens[eye].uv;
     for (int k = 0; k < 2; ++k)
         *(k ? v : u) = (float)((g[j][i][k] * (1 - a) + g[j][i + 1][k] * a) * (1 - b) + (g[j + 1][i][k] * (1 - a) + g[j + 1][i + 1][k] * a) * b);
-    return hypot(*u - .5f, *v - .5f) < RIM / 2;
+    return 1;
 }
 
 typedef struct { const PoseFile *f; int eye, w, h; double tan_half; } Flat;      // a flat picture; tangent of half its width
@@ -127,7 +127,7 @@ static int view_place(const Flat *p, Rot r, double px, double py, float *u, floa
 // and middles decide.
 static int view_fits(const Flat *p, Rot r) {
     float u, v;
-    for (int k = 0; k < 9; ++k) if (!view_place(p, r, p->w * (k % 3) / 2., p->h * (k / 3) / 2., &u, &v)) return 0;
+    for (int k = 0; k < 9; ++k) if (!view_place(p, r, p->w * (k % 3) / 2., p->h * (k / 3) / 2., &u, &v) || hypot(u - .5f, v - .5f) > RIM / 2) return 0;
     return 1;
 }
 

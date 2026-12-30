@@ -1338,6 +1338,19 @@ def test_hw_cmd_looks_through_the_lens_only_when_it_is_known():
     assert after(cmd, "--steady") == "0.7" and after(cmd, "--level") == "1"
 
 
+def test_the_head_is_followed_only_for_the_flat_view(ring_file):
+    path, _ = ring_file
+    enc = vs.Encoder(vs.Config(shm=str(path), layout="mono-flat"), vs.FrameRing(str(path)))
+    did = []
+    enc.pose.start, enc.pose.stop = lambda: did.append("start"), lambda: did.append("stop")
+    enc.pose.ready = lambda: True
+    enc._open_ring(True)
+    assert enc.lens and did == ["start"]
+    enc.cfg.layout = "stereo"
+    enc._open_ring(True)
+    assert not enc.lens and did == ["start", "stop"]
+
+
 def test_a_hardware_encoder_that_fails_hands_over_to_x264(ring_file, tmp_path, monkeypatch):
     path, _ = ring_file
     helper = fake_helper(tmp_path, "exit 1")

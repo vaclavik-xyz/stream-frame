@@ -790,6 +790,8 @@ class Encoder:
         if hw and cfg.layout.startswith("mono-flat"):
             self.pose.start()
             self.lens = self.pose.ready()
+        else:
+            self.pose.stop()                  # nobody needs to know where the head is
         if self.request is not None:
             if hw:
                 shot = (views.lens_view(cfg.layout, cfg.height, cfg.fov) if self.lens

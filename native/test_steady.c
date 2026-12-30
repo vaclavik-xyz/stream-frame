@@ -62,7 +62,10 @@ static double spread(double hz, double shake, double turn, double *lag) {
         if (i > 300) *lag = fmax(*lag, fabs(wrap(y - turn * t - aim)));
         float u, w2;
         for (int k = 0; k < 4; ++k)
-            OK(view_place(&s.flat, v, k & 1 ? 1919.5 : .5, k & 2 ? 1079.5 : .5, &u, &w2), "corner %d outside the lens at %.2f s", k, t);
+            OK(view_place(&s.flat, v, k & 1 ? 1919.5 : .5, k & 2 ? 1079.5 : .5, &u, &w2) && hypot(u - .5, w2 - .5) <= RIM / 2 + 1e-3, "corner %d outside the lens at %.2f s", k, t);
+        /* sfenc's grid ends below the picture, 1080 being no multiple of 16. It needs a place there too, or
+           the last lines of the picture go black */
+        for (int k = 0; k <= 1920; k += 16) OK(view_place(&s.flat, v, k, 1088, &u, &w2), "no place below the picture at %d, %.2f s", k, t);
     }
     return sqrt(fmax(0, sum2 / n - sum / n * sum / n));
 }
