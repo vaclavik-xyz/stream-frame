@@ -55,6 +55,8 @@ The numbers come from `scripts/latency_bench.py`, which reads a clock out of the
 - **A calm picture.** A head trembles and tilts all the time, which is hard to watch on a TV. On a Steam
   Frame the flat view follows the head like a camera on a gimbal and keeps the horizon level, seen through
   the lens as it was measured at the factory, so straight things are straight. One setting turns it off.
+- **Your voice, when you want it.** A switch in the settings adds the headset's microphone to the sound. It is
+  off by default and goes off by itself when nobody watches.
 - **Self-healing on both ends.** The page reconnects by itself and returns from HLS to live video when it
   can; the daemon re-opens the capture ring when the compositor restarts, reconnects to MediaMTX, and
   keeps viewers connected while an encoder is replaced (a 0.3 s freeze).

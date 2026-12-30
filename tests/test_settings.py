@@ -59,6 +59,14 @@ def test_the_view_settings_take_only_what_the_lens_can_show():
             prefs.validate(bad)
 
 
+def test_a_microphone_is_never_remembered(tmp_path):
+    path = tmp_path / "settings.json"
+    prefs.save(str(path), {"fps": 60, "mic": True})
+    assert prefs.load(str(path)) == {"fps": 60} and "mic" not in path.read_text()
+    path.write_text(json.dumps({"version": prefs.SETTINGS_VERSION, "settings": {"mic": True, "fps": 72}}))
+    assert prefs.load(str(path)) == {"fps": 72}                       # nor believed when somebody wrote it there
+
+
 def test_layout_must_be_one_the_encoder_knows():
     assert prefs.validate({"layout": "stereo"})["layout"] == "stereo"
     with pytest.raises(ValueError, match="layout has to be one of"):

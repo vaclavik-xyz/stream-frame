@@ -41,8 +41,10 @@ SETTINGS_VERSION = 1
 DEFAULT_PATH = "~/.config/streamframe/settings.json"
 
 # what a change costs: encoder fields need a new ffmpeg process, the rest only touch the daemon
-ENCODER_FIELDS = {"bitrate", "fps", "fov", "height", "level", "steady", "layout", "threads", "nice", "adapt", "record", "record_time"}
+ENCODER_FIELDS = {"bitrate", "fps", "fov", "height", "level", "mic", "steady", "layout", "threads", "nice", "adapt", "record", "record_time"}
 LIVE_FIELDS = {"gaze"}
+# never written to disk: a microphone must not be on because somebody wanted it on last week
+MOMENTARY = {"mic"}
 
 BITRATE_MIN = 1 * 1024 ** 2          # binary on purpose: the limits are what the panel shows (1M..20M)
 BITRATE_MAX = 20 * 1024 ** 2
@@ -126,6 +128,7 @@ VALIDATORS = {
     "fov": _one_of("fov", views.FOVS),
     "steady": _one_of("steady", tuple(views.STEADY)),
     "level": _bool("level"),
+    "mic": _bool("mic"),
     "layout": _layout,
     "threads": _int("threads", 0, THREADS_MAX),
     "nice": _int("nice", 0, 19),
@@ -144,6 +147,7 @@ LIMITS = {
     "fov": {"kind": "choice", "values": list(views.FOVS)},
     "steady": {"kind": "choice", "values": list(views.STEADY)},
     "level": {"kind": "bool"},
+    "mic": {"kind": "bool"},
     "threads": {"kind": "int", "min": 0, "max": THREADS_MAX},
     "nice": {"kind": "int", "min": 0, "max": 19},
     "record_time": {"kind": "int", "min": 30, "max": 3600},
@@ -162,6 +166,7 @@ def current(cfg) -> dict:
         "fov": cfg.fov,
         "steady": cfg.steady,
         "level": bool(cfg.level),
+        "mic": bool(cfg.mic),
         "layout": cfg.layout,
         "threads": cfg.threads,
         "nice": cfg.nice,
@@ -244,12 +249,13 @@ def load(path: str) -> dict:
     if data.get("version") != SETTINGS_VERSION:
         return {}
     stored = data.get("settings")
-    return stored if isinstance(stored, dict) else {}
+    return {k: v for k, v in stored.items() if k not in MOMENTARY} if isinstance(stored, dict) else {}
 
 
 def save(path: str, values: dict) -> None:
     """Persist the settings that are currently running — atomically, owner-only."""
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    values = {name: value for name, value in values.items() if name not in MOMENTARY}
     payload = {"version": SETTINGS_VERSION, "settings": values,
                "about": "written by the daemon after the pipeline ran with these values"}
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".settings-")

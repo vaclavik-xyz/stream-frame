@@ -284,6 +284,7 @@
   <span id="chip-fps"></span>
   <span id="chip-rate"></span>
   <span id="chip-age"></span>
+  <span class="rec off" id="chip-mic" title="everybody who watches hears the microphone of the headset"><i></i>mic</span>
   <span class="rec off" id="chip-rec"><i></i><span id="chip-rec-time">0:00</span></span>
 </div>
 <div id="mark"><span class="dot"></span>Stream Frame</div>
@@ -380,6 +381,7 @@
   let mode = wantHls || !canRtc ? "hls" : "webrtc";
 
   let lastTime = -1, lastMove = Date.now(), restarts = 0, restarting = false;
+  let resting = false;                       // let go of the stream because nobody is looking
   let calmRtt = null;                        // the round trip when nothing is queueing
   let status = null, live = null, slowWhy = "", route = null;
   const net = { ms: null, rtt: null, jitter: null, via: "", lost: 0 };
@@ -399,13 +401,13 @@
   }
 
   function restartHls(why) {
-    if (restarting) return;
+    if (restarting || resting) return;
     restarting = true; restarts++;
     say("reconnecting (" + why + ")…");
     beacon(why + " restarts=" + restarts);
     try { v.pause(); } catch (e) {}
     v.removeAttribute("src"); v.load();
-    setTimeout(() => { if (mode === "hls") attachHls(); else restarting = false; },
+    setTimeout(() => { if (mode === "hls" && !resting) attachHls(); else restarting = false; },
                400 + Math.min(restarts * 300, 2500));
   }
 
@@ -546,7 +548,7 @@
 
   // stuck on the slow path without having asked for it: look for a way back
   setInterval(async () => {
-    if (mode !== "hls" || wantHls || !canRtc) return;
+    if (mode !== "hls" || wantHls || !canRtc || resting) return;
     const turn = ++connecting;
     try {
       const s = await openRtc(0);                         // resolves on a decoded frame, so no black flash
@@ -560,7 +562,7 @@
   const NAMES = { lan: "same network", hotspot: "headset hotspot", usb: "USB cable", local: "this machine", tailnet: "Tailscale" };
   const refreshRoute = () => fetch(qs("api/route")).then((r) => (r.ok ? r.json() : null))
     .then((r) => { route = r || route; }).catch(() => {});
-  refreshRoute(); setInterval(refreshRoute, 20000);
+  refreshRoute(); setInterval(() => { if (!resting) refreshRoute(); }, 20000);
 
   function describeRoute() {
     let kind = "", relay = "", direct = null;
@@ -582,6 +584,7 @@
   setInterval(async () => {
     const s = live;
     if (!s || mode !== "webrtc") return;
+    if (document.hidden) net.seen = Date.now();           // browsers do not decode what nobody sees
     let video = null, pair = null;
     const all = await s.pc.getStats().catch(() => null);
     if (!all || live !== s) return;
@@ -674,6 +677,31 @@
   if (mode === "hls") attachHls(); else startWebrtc();
   syncModeButton();
 
+  // A forgotten tab must not keep the headset encoding all night. Nobody sees a hidden page; when nobody
+  // hears it either, it lets go after a minute and is back as soon as somebody looks.
+  let hiddenSince = 0;
+  function rest() {
+    resting = true; connecting++;
+    beacon("resting, nobody is looking");
+    const old = live; live = null; closeRtc(old);
+    try { v.pause(); } catch (e) {}
+    v.srcObject = null; v.removeAttribute("src"); v.load();
+    if (es) { es.close(); es = null; }                    // every request wakes the encoder, this one included
+  }
+  setInterval(() => {
+    if (!document.hidden) { hiddenSince = 0; return; }
+    hiddenSince = hiddenSince || Date.now();
+    if (!resting && v.muted && !document.pictureInPictureElement && Date.now() - hiddenSince > 60000) rest();
+  }, 1000);
+  document.addEventListener("visibilitychange", () => {
+    net.seen = lastMove = Date.now();                     // no picture was expected while hidden
+    if (document.hidden || !resting) return;
+    resting = restarting = false; hiddenSince = 0;
+    if (mode === "hls") attachHls(); else startWebrtc();
+    if (gazeOn) gazeSet(true);
+    pollStatus(); refreshRoute();
+  });
+
   // a frozen HTTP stream does not always fire an error - watch the clock
   setInterval(() => {
     if (mode !== "hls" || v.paused || v.ended) return;
@@ -684,6 +712,7 @@
   // status polling doubles as the keep-alive for the on-demand encoder
   let still = 0;
   function pollStatus() {
+    if (resting) return;                                  // asking would keep the encoder awake
     fetch(qs("status?t=" + Date.now())).then((r) => r.json()).then((j) => {
       status = j;
       // capture starts with the first viewer, so one empty answer means nothing yet
@@ -903,6 +932,7 @@
   const chipFps = document.getElementById("chip-fps");
   const chipRate = document.getElementById("chip-rate");
   const chipAge = document.getElementById("chip-age");
+  const chipMic = document.getElementById("chip-mic");
   const chipRec = document.getElementById("chip-rec");
   const chipRecTime = document.getElementById("chip-rec-time");
   let lastActivity = Date.now();
@@ -932,6 +962,7 @@
     chipAge.classList.toggle("ok", late != null && late < 0.2);
     chipAge.classList.toggle("late", late != null && late >= 1);
     document.getElementById("clip").classList.toggle("off", status.clip_window === 0);
+    chipMic.classList.toggle("off", !status.mic);
     const rec = status.record || {};
     const on = !!(rec.enabled && status.encoder);
     chipRec.classList.toggle("off", !on);
@@ -1139,6 +1170,11 @@
       panelBody.appendChild(choice("steady", "calm picture — takes out the trembling of the head", lim.steady.values, s.steady));
       panelBody.appendChild(toggle("level", "keep the horizon level", s.level));
       panelBody.appendChild(choice("fov", "field of view, degrees", lim.fov.values, s.fov));
+    }
+
+    if (s.mic !== undefined) {
+      panelBody.appendChild(section("Sound"));
+      panelBody.appendChild(toggle("mic", "microphone of the headset — everybody who watches hears it; off again when nobody does", s.mic));
     }
 
     panelBody.appendChild(section("Encoder"));

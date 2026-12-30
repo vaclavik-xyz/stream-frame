@@ -218,6 +218,7 @@ class Config:
     clip_window: float = 90.0          # seconds of history kept aside so a clip can reach back
     idle: float = 30.0                 # seconds without a viewer; starting again takes about one
     audio: str = ""                    # "" = off, "auto" = default sink monitor, or a pulse source
+    mic: bool = False                  # the wearer's microphone on top of it; only ever switched on by hand
     rtsp_url: str | None = "rtsp://127.0.0.1:8554/vr"
     mediamtx_api: str = "http://127.0.0.1:9997"
     webrtc_url: str = ""               # MediaMTX's WebRTC page when it is not on this machine
@@ -483,6 +484,9 @@ class Encoder:
         self._mute_for = 60.0
         self._sound_back = False
         self._sound = False
+        self._game_sound = False              # the running session carries --audio, not only the microphone
+        self._mic = False                     # whether it carries the microphone
+        self._mic_kept = False                # segments kept for clips may have it, even when it is off by now
         self._hw_path: str | None = None      # None = not looked for yet, "" = there is none
         self._hw_failed = False
         self._encoder_name = ""
@@ -508,6 +512,15 @@ class Encoder:
         self._seq_no: int | None = None
         self._readers_at = 0.0
         self._readers_n = 0
+
+    def forget_mic(self) -> bool:
+        """Switch the microphone off; True when it was heard since the last time."""
+        kept, self._mic_kept = self._mic_kept, False
+        if self.cfg.mic or self._mic:
+            self.cfg.mic = self._mic = False
+            tell_wearer(False)
+            log("microphone: switched off, nobody is watching")
+        return kept
 
     # -- lifecycle ----------------------------------------------------------
     def ensure(self) -> None:
@@ -662,20 +675,27 @@ class Encoder:
                 "--epoch", f"{epoch:.6f}", "--stats", self._progress_path()]
 
     def mux_cmd(self, start_no: int, epoch: float, audio: str | None = None,
-                opus_port: int | None = None, container: str = "mpegts") -> list[str]:
+                opus_port: int | None = None, container: str = "mpegts", mic: str | None = None) -> list[str]:
         cfg = self.cfg
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostats", "-copyts",
                "-probesize", "200000", "-fflags", "nobuffer", "-f", container, "-i", "pipe:0"]
         maps = ["-map", "0:v"]
         if audio:
             cmd += audio_input_args(audio, epoch)
+            live = saved = "1:a"
+            if mic:
+                # both come from the same sound server and its one clock, so they cannot drift apart
+                live, saved = "[live]", "[saved]"
+                split = "asplit=2[live][saved]" if opus_port is not None else "anull[saved]"
+                cmd += audio_input_args(mic, epoch)
+                cmd += ["-filter_complex", f"[1:a][2:a]amix=inputs=2:duration=first:normalize=0,{split}"]
             if opus_port is not None:
                 # WebRTC takes Opus and nothing else. Its own output, so it waits for no picture.
-                cmd += ["-map", "1:a", "-c:a", "libopus", "-b:a", "96k", "-ar", "48000", "-ac", "2",
+                cmd += ["-map", live, "-c:a", "libopus", "-b:a", "96k", "-ar", "48000", "-ac", "2",
                         "-application", "lowdelay", "-frame_duration", "10",
                         "-payload_type", str(rtsp_push.AUDIO_PT), "-f", "rtp",
                         f"rtp://127.0.0.1:{opus_port}?pkt_size=1200"]
-            maps += ["-map", "1:a"]
+            maps += ["-map", saved]
         codecs = ["-c:v", "copy"]
         if audio:
             codecs += ["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]
@@ -870,7 +890,7 @@ class Encoder:
         if self._sound_back:
             self._sound_back, self._mute_until = False, 0.0
             return True
-        if not self._sound and self._mute_until and time.monotonic() >= self._mute_until:
+        if not self._game_sound and self._mute_until and time.monotonic() >= self._mute_until:
             self._mute_for = min(self._mute_for * 2, 900.0)
             self._mute_until = time.monotonic() + self._mute_for
 
@@ -931,6 +951,15 @@ class Encoder:
         audio = None if self._mute_until else resolve_audio(cfg)
         if cfg.audio and not audio and not self._mute_until:
             self._mute_until = time.monotonic() + self._mute_for       # no sink yet: keep looking for one
+        self._game_sound = bool(audio)
+        mic = resolve_mic() if cfg.mic else None
+        if cfg.mic and not mic:
+            cfg.mic = False
+            log("microphone: there is none, switched off")
+        with_mic = bool(mic)
+        self._mic_kept |= with_mic
+        if mic and not audio:
+            audio, mic = mic, None                       # nothing else to hear
         opus = bool(audio) and bool(cfg.rtsp_url) and libopus_available()
         epoch = time.time()
         push = mux = None
@@ -942,7 +971,7 @@ class Encoder:
             ports = push.ports if push else []
             rtp_port = ports[0] if ports else None
             mux_cmd = self.mux_cmd(start_no, epoch, audio, ports[1] if opus else None,
-                                   "flv" if hw else "mpegts")
+                                   "flv" if hw else "mpegts", mic)
             video_cmd = (self.hw_cmd(hw, epoch, rtp_port) if hw
                          else self.video_cmd(width, height, epoch, rtp_port))
             self._encoder_name = "hardware" if hw else "x264"
@@ -962,6 +991,9 @@ class Encoder:
                 self._proc, self._mux = proc, mux
                 self._over.clear()
             self._sound = bool(audio)
+            if with_mic != self._mic:
+                self._mic = with_mic
+                tell_wearer(with_mic)
             self.sessions += 1
             self.started_at = time.time()
             log(f"encoder started (layout={cfg.layout}, {what}, {cfg.bitrate})")
@@ -970,8 +1002,12 @@ class Encoder:
             if mux is not None:
                 if audio and mux.poll() is not None and time.monotonic() - began < 10:
                     # a sound device that went away must cost the sound, not the picture
-                    log(f"audio: the sound source failed, next try in {self._mute_for:.0f} s")
-                    self._mute_until = time.monotonic() + self._mute_for
+                    if with_mic:                      # perhaps it was only the microphone: go on without it
+                        cfg.mic = False
+                        log("microphone: the sound failed with it, switched off")
+                    else:
+                        log(f"audio: the sound source failed, next try in {self._mute_for:.0f} s")
+                        self._mute_until = time.monotonic() + self._mute_for
                 elif audio and time.monotonic() - began >= 10:
                     self._mute_for = 60.0
                 self._finish_mux(mux)
@@ -1143,6 +1179,7 @@ class Encoder:
             "quality_note": self.quality.note() if self.cfg.adapt else "",
             "publishing": bool(self._push and self._push.connected),
             "sound": self._sound,
+            "mic": self._mic and self.alive(),
             "hls_time": self.cfg.hls_time,
         }
 
@@ -1230,6 +1267,8 @@ class Runtime:
                     ok, why = self._restart_verified()
                     if not ok:
                         raise RuntimeError(why)
+                    if values.get("mic") and not self.cfg.mic:
+                        self.notes.append("the microphone did not answer and is off again")
                 if "gaze" in values:
                     if values["gaze"]:
                         if not self.start_gaze():
@@ -1933,6 +1972,28 @@ def resolve_audio(cfg: Config) -> str | None:
     return want
 
 
+def resolve_mic() -> str | None:
+    """The microphone the headset records from, None when there is none."""
+    try:
+        out = subprocess.run(["pactl", "get-default-source"], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    name = out.stdout.strip()
+    # without a microphone the sound server names what is being played as the default source
+    return name if name and not name.startswith("@") and not name.endswith(".monitor") else None
+
+
+def tell_wearer(on: bool) -> None:
+    """A sound in the headset. Anybody who can open the page can switch the microphone on; whoever wears
+    the headset has to notice."""
+    name = "device-added" if on else "device-removed"
+    try:
+        subprocess.Popen(["paplay", f"/usr/share/sounds/freedesktop/stereo/{name}.oga"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        log("microphone: no paplay here, so the headset cannot say that it is " + ("on" if on else "off"))
+
+
 def wall_clock_filter(epoch: float) -> str:
     """Stamp each frame with the time it arrived, counted from `epoch`."""
     return f"settb=1/90000,setpts=(RTCTIME-{int(epoch * 1e6)})/(TB*1000000)"
@@ -2074,6 +2135,8 @@ def watchdog(cfg: Config, enc: Encoder, ring: FrameRing) -> None:
                 enc.quality.reset()
                 enc.stop(wait=4.0)          # returns once the child is reaped
                 clear_hls(cfg)              # a stale playlist pointing at deleted segments is worse
+                if enc.forget_mic():        # whoever comes next finds it off, and cannot cut a clip of it either
+                    shutil.rmtree(clips.recent_dir(cfg.hls_dir), ignore_errors=True)
                 continue
         except Exception as exc:                      # keep the watchdog alive no matter what
             log(f"watchdog: {type(exc).__name__}: {exc}")
