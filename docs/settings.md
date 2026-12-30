@@ -14,6 +14,7 @@ and it is built so that a mistake costs a second of picture, never a dead stream
 | `steady` | `off`, `soft`, `strong` | encoder |
 | `level` | on / off | encoder |
 | `fov` | 60, 70, 80 degrees | encoder |
+| `mic` | on / off, never remembered | encoder |
 | `threads` | 0 – 8 (0 = whatever x264 picks; the video chip ignores it) | encoder |
 | `nice` | 0 – 19 | encoder |
 | `adapt` | on / off | encoder |
@@ -25,6 +26,14 @@ Everything except `gaze` lives in the encoder's command line, so it costs a rest
 live viewers stay connected, the open MP4 chunk is closed properly and a new one starts.
 `gaze` only starts or stops the reader, so the picture never notices. `steady`, `level` and `fov` need the
 real lens (`docs/architecture.md`); the panel shows them only while a stream uses it.
+
+## The microphone
+
+`mic` mixes the microphone of the headset into the sound of the stream, for viewers and for recordings alike.
+It is off, and it goes off again when the last viewer leaves or the daemon restarts; it is never written to
+the settings file. Anybody who may change settings can switch it on, so the headset plays a short sound
+whenever it goes on or off, and the player shows "mic" while it is live. Set `--token` when people you do not
+know share the network.
 
 ## What a change does, in order
 

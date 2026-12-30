@@ -284,6 +284,7 @@
   <span id="chip-fps"></span>
   <span id="chip-rate"></span>
   <span id="chip-age"></span>
+  <span class="rec off" id="chip-mic" title="everybody who watches hears the microphone of the headset"><i></i>mic</span>
   <span class="rec off" id="chip-rec"><i></i><span id="chip-rec-time">0:00</span></span>
 </div>
 <div id="mark"><span class="dot"></span>Stream Frame</div>
@@ -903,6 +904,7 @@
   const chipFps = document.getElementById("chip-fps");
   const chipRate = document.getElementById("chip-rate");
   const chipAge = document.getElementById("chip-age");
+  const chipMic = document.getElementById("chip-mic");
   const chipRec = document.getElementById("chip-rec");
   const chipRecTime = document.getElementById("chip-rec-time");
   let lastActivity = Date.now();
@@ -932,6 +934,7 @@
     chipAge.classList.toggle("ok", late != null && late < 0.2);
     chipAge.classList.toggle("late", late != null && late >= 1);
     document.getElementById("clip").classList.toggle("off", status.clip_window === 0);
+    chipMic.classList.toggle("off", !status.mic);
     const rec = status.record || {};
     const on = !!(rec.enabled && status.encoder);
     chipRec.classList.toggle("off", !on);
@@ -1139,6 +1142,11 @@
       panelBody.appendChild(choice("steady", "calm picture — takes out the trembling of the head", lim.steady.values, s.steady));
       panelBody.appendChild(toggle("level", "keep the horizon level", s.level));
       panelBody.appendChild(choice("fov", "field of view, degrees", lim.fov.values, s.fov));
+    }
+
+    if (s.mic !== undefined) {
+      panelBody.appendChild(section("Sound"));
+      panelBody.appendChild(toggle("mic", "microphone of the headset — everybody who watches hears it; off again when nobody does", s.mic));
     }
 
     panelBody.appendChild(section("Encoder"));

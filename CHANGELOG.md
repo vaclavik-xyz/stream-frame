@@ -10,6 +10,8 @@ All notable changes to this project are documented here. The format follows
 - **A calm picture** (Steam Frame, flat view on the video chip). The view follows the head like a camera on
   a gimbal, keeps the horizon level and corrects the lens with its factory calibration, so straight things
   are straight. `--steady strong|soft|off`, `--level`, `--fov`, or "View" in the settings.
+- **The wearer's microphone**, mixed into the stream on request ("Sound" in the settings). Off by default, off
+  again when the last viewer leaves, never remembered. The headset plays a sound when it goes on or off.
 
 ## [0.2.0] - 2026-12-29
 

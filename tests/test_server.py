@@ -465,6 +465,57 @@ def test_playlist_gets_aac_and_webrtc_gets_opus():
     assert after(files, "-c:a") == "aac" and files.count("-map") == 2
 
 
+def test_the_microphone_is_mixed_into_every_copy_of_the_sound():
+    enc = encoder(vs.Config(hls_dir="/tmp/x"))
+    both = enc.mux_cmd(0, 0.0, "spk.monitor", 5006, "flv", "the-mic")
+    assert [both[i + 1] for i, a in enumerate(both) if a == "-i"] == ["pipe:0", "spk.monitor", "the-mic"]
+    assert "amix=inputs=2" in after(both, "-filter_complex")
+    assert [both[i + 1] for i, a in enumerate(both) if a == "-map"] == ["[live]", "0:v", "[saved]"]
+    files = enc.mux_cmd(0, 0.0, "spk.monitor", None, "flv", "the-mic")
+    assert "[live]" not in " ".join(files) and [files[i + 1] for i, a in enumerate(files) if a == "-map"] == ["0:v", "[saved]"]
+
+
+@pytest.mark.parametrize("live", [None, 5996])
+def test_ffmpeg_accepts_the_mix(tmp_path, live):
+    enc = encoder(vs.Config(hls_dir=str(tmp_path)))
+    cmd = enc.mux_cmd(0, 0.0, "lavfi:sine=frequency=300:duration=2", live, "mpegts", "lavfi:sine=frequency=900:duration=2")
+    picture = subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=s=64x64:d=2", "-c:v", "libx264",
+                              "-f", "mpegts", "-"], capture_output=True, check=True).stdout
+    done = subprocess.run(cmd, input=picture, capture_output=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+    assert list(tmp_path.glob("live*.ts"))
+
+
+@pytest.mark.parametrize("answer, mic", [("alsa_input.mic", "alsa_input.mic"), ("spk.monitor", None), ("@DEFAULT_SOURCE@", None),
+                                         ("", None)])
+def test_only_a_real_microphone_counts(monkeypatch, answer, mic):
+    monkeypatch.setattr(vs.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, answer + "\n", ""))
+    assert vs.resolve_mic() == mic
+
+
+@pytest.mark.parametrize("works", [True, False])
+def test_the_microphone_tells_the_wearer_and_costs_no_picture(ring_file, tmp_path, monkeypatch, works):
+    path, _ = ring_file
+    enc = vs.Encoder(vs.Config(rtsp_url="", hls_dir=str(tmp_path / "hls"), nice=0, encoder="x264", audio="x", mic=True),
+                     vs.FrameRing(str(path)))
+    told = []
+    monkeypatch.setattr(vs, "tell_wearer", told.append)
+    monkeypatch.setattr(vs, "resolve_mic", lambda: "the-mic")
+    monkeypatch.setattr(enc, "video_cmd", lambda *a: [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"])
+    monkeypatch.setattr(enc, "mux_cmd", lambda start, epoch, audio, opus, container, mic: [
+        sys.executable, "-c", "raise SystemExit(1)" if mic and not works else "import time; time.sleep(60)"])
+    enc.ensure()
+    for _ in range(100):
+        time.sleep(0.1)
+        if enc.alive() and enc._sound and enc._mic == works and enc.cfg.mic == works and enc.frames > 1:
+            break
+    state = enc.alive(), enc._sound, enc._mic, enc.cfg.mic
+    enc.forget_mic()
+    enc.shutdown()
+    assert state == (True, True, works, works)                # without it the other sound stays
+    assert told == [True, False] and not enc.cfg.mic
+
+
 def test_no_opus_without_webrtc():
     cmd = encoder(vs.Config(hls_dir="/tmp/x")).mux_cmd(0, 0.0, "spk.monitor", None)
     assert "libopus" not in cmd and after(cmd, "-c:a") == "aac"
