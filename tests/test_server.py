@@ -475,6 +475,7 @@ def test_the_microphone_is_mixed_into_every_copy_of_the_sound():
     assert "[live]" not in " ".join(files) and [files[i + 1] for i, a in enumerate(files) if a == "-map"] == ["0:v", "[saved]"]
 
 
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not in PATH")
 @pytest.mark.parametrize("live", [None, 5996])
 def test_ffmpeg_accepts_the_mix(tmp_path, live):
     enc = encoder(vs.Config(hls_dir=str(tmp_path)))
@@ -1102,6 +1103,21 @@ def test_the_publisher_outlives_the_encoder(monkeypatch):
     assert enc._publisher(False) is not first and first.closed     # another set of tracks
     enc._close_push()
     assert made[-1].closed and enc._push is None
+
+
+def test_the_microphone_alone_does_not_pass_for_the_game(monkeypatch):
+    """With the speaker gone the microphone is heard alone; the speaker still has to be looked for."""
+    enc = encoder(vs.Config(audio="auto", mic=True))
+    monkeypatch.setattr(vs, "sound_works", lambda c: True)
+    enc._sound, enc._game_sound, enc._mute_until = True, False, time.monotonic() - 1
+    enc._sound_is_due()
+    for _ in range(100):
+        if enc._sound_back:
+            break
+        time.sleep(0.01)
+    assert enc._sound_is_due()
+    enc._game_sound = True
+    assert not enc._sound_is_due()
 
 
 @pytest.mark.parametrize("sink_is_gone", [False, True])

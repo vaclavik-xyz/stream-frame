@@ -484,7 +484,8 @@ class Encoder:
         self._mute_for = 60.0
         self._sound_back = False
         self._sound = False
-        self._mic = False                     # whether the running session carries the microphone
+        self._game_sound = False              # the running session carries --audio, not only the microphone
+        self._mic = False                     # whether it carries the microphone
         self._hw_path: str | None = None      # None = not looked for yet, "" = there is none
         self._hw_failed = False
         self._encoder_name = ""
@@ -511,11 +512,14 @@ class Encoder:
         self._readers_at = 0.0
         self._readers_n = 0
 
-    def forget_mic(self) -> None:
-        if self.cfg.mic or self._mic:
+    def forget_mic(self) -> bool:
+        """Switch the microphone off; True when it was on."""
+        was_on = self.cfg.mic or self._mic
+        if was_on:
             self.cfg.mic = self._mic = False
             tell_wearer(False)
             log("microphone: switched off, nobody is watching")
+        return was_on
 
     # -- lifecycle ----------------------------------------------------------
     def ensure(self) -> None:
@@ -885,7 +889,7 @@ class Encoder:
         if self._sound_back:
             self._sound_back, self._mute_until = False, 0.0
             return True
-        if not self._sound and self._mute_until and time.monotonic() >= self._mute_until:
+        if not self._game_sound and self._mute_until and time.monotonic() >= self._mute_until:
             self._mute_for = min(self._mute_for * 2, 900.0)
             self._mute_until = time.monotonic() + self._mute_for
 
@@ -946,6 +950,7 @@ class Encoder:
         audio = None if self._mute_until else resolve_audio(cfg)
         if cfg.audio and not audio and not self._mute_until:
             self._mute_until = time.monotonic() + self._mute_for       # no sink yet: keep looking for one
+        self._game_sound = bool(audio)
         mic = resolve_mic() if cfg.mic else None
         if cfg.mic and not mic:
             cfg.mic = False
@@ -2127,8 +2132,9 @@ def watchdog(cfg: Config, enc: Encoder, ring: FrameRing) -> None:
                 log("idle, stopping encoder")
                 enc.quality.reset()
                 enc.stop(wait=4.0)          # returns once the child is reaped
-                enc.forget_mic()            # whoever watches next finds it off
                 clear_hls(cfg)              # a stale playlist pointing at deleted segments is worse
+                if enc.forget_mic():        # whoever comes next finds it off, and cannot cut a clip of it either
+                    shutil.rmtree(clips.recent_dir(cfg.hls_dir), ignore_errors=True)
                 continue
         except Exception as exc:                      # keep the watchdog alive no matter what
             log(f"watchdog: {type(exc).__name__}: {exc}")
