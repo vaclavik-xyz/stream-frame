@@ -251,7 +251,8 @@ def load(path: str) -> dict:
     stored = data.get("settings")
     # Up to 0.2 the service recorded from the first day, and any saved change wrote that down as if it had been
     # wanted. Such a file does not know it was a choice; from then on the switch counts.
-    if isinstance(stored, dict) and not data.get("record_was_chosen"):
+    # Switched off is a choice either way.
+    if isinstance(stored, dict) and not data.get("record_was_chosen") and stored.get("record") is not False:
         stored = {k: v for k, v in stored.items() if k != "record"}
     return {k: v for k, v in stored.items() if k not in MOMENTARY} if isinstance(stored, dict) else {}
 

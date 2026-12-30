@@ -71,6 +71,8 @@ def test_recording_that_was_never_chosen_is_not_carried_over(tmp_path):
     path = tmp_path / "settings.json"
     path.write_text(json.dumps({"version": 1, "settings": {"record": True, "fps": 72}}))       # as 0.1 and 0.2 wrote it
     assert prefs.load(str(path)) == {"fps": 72}
+    path.write_text(json.dumps({"version": 1, "settings": {"record": False}}))                  # somebody did want that
+    assert prefs.load(str(path)) == {"record": False}
     prefs.save(str(path), {"record": True, "fps": 72})
     assert prefs.load(str(path)) == {"record": True, "fps": 72}
 

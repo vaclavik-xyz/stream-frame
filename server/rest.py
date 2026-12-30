@@ -12,7 +12,7 @@ import time
 
 import headpose
 
-NOBODY_WAITS = 60.0                  # seconds without a page asking, then sfpose may go too
+NOBODY_WAITS = 60.0                  # seconds without anybody asking, then sfpose goes too, until somebody does
 
 
 class Rest:
@@ -46,9 +46,12 @@ class Rest:
                 elif self.enc.alive():                    # started some other way, by a change of the settings
                     self.asleep = self.enc.keep_pose = False
                 elif now - self._last_request() > NOBODY_WAITS:
-                    self.asleep = self.enc.keep_pose = False
-                    self.enc.pose.stop()
+                    # still asleep: an RTSP player says nothing for hours and then reconnects by itself
+                    if self.enc.keep_pose:
+                        self.enc.keep_pose = False
+                        self.enc.pose.stop()
                 else:
+                    self.enc.keep_pose = True
                     self.enc.pose.start()                 # SteamVR may have restarted and taken it along
                 return
             # None: not known, because the view does not need sfpose or there is none. Then nothing rests

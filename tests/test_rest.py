@@ -99,10 +99,29 @@ def test_when_nobody_waits_sfpose_goes_too(world):
     world.worn = False
     world.pass_(610)
     world.pass_(65, watched=False)
-    assert world.enc.pose.stopped == 1 and not world.rest.asleep and not world.enc.running
+    assert world.enc.pose.stopped == 1 and world.rest.asleep and not world.enc.running
+    world.worn = None                                       # nobody can tell without sfpose
+    world.pass_(1000, watched=False)
+    assert world.enc.pose.stopped == 1 and world.rest.asleep
+    before = world.enc.pose.started
+    world.pass_(1)                                          # somebody asks, so look again
+    assert world.enc.pose.started > before and world.enc.keep_pose and not world.enc.running
     world.worn = True
-    world.pass_(5, watched=False)
-    assert not world.enc.running                            # and nothing starts for nobody
+    world.pass_(1)
+    assert world.enc.running and not world.rest.asleep
+
+
+def test_a_player_that_reconnects_after_a_silent_evening_wakes_nobody(world):
+    """RTSP says nothing over HTTP while it plays, so the last request is long ago when the rest begins."""
+    world.pass_(1000, watched=False)
+    world.worn = False
+    world.pass_(605, watched=False)
+    assert world.rest.asleep
+    for _ in range(50):
+        world.pass_(5, watched=False)
+        world.asked = world.now                             # what /wake does; it leaves a sleeping encoder alone
+        world.pass_(3, watched=False)
+        assert world.rest.asleep and not world.enc.running
 
 
 def test_a_change_of_the_settings_ends_the_rest(world):
