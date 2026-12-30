@@ -74,6 +74,7 @@ class Quality:
         self._wanted = 0            # what the shares above are shares of
         self._in_a_row: dict[str, int] = {}        # viewer -> bad reports since the last good one
         self._regular: dict[str, tuple[float, bool]] = {}      # viewer -> (last regular report, nothing arrived)
+        self._froze: dict[str, float] = {}         # viewer -> when a bare "it froze" came, for the next regular report
         self._jerks: dict[str, list[float]] = {}   # viewer -> when the picture froze though everything arrived
         self._forget_hiccups()
         self._steps: list[tuple[int, int]] = []
@@ -115,7 +116,12 @@ class Quality:
 
     def report(self, viewer: str, report: dict, sending: int = 0) -> None:
         """`sending` is what the encoder produces at the moment, in bits per second."""
-        now, bad = self._clock(), self.is_bad(report)
+        now = self._clock()
+        with self._lock:                             # every viewer's reports come in a thread of their own
+            froze = self._froze.pop(viewer, float("-inf")) if "kbps" in report else float("-inf")
+        if now - froze <= 2.5:
+            report = {**report, "freezes": max(1.0, self._number(report, "freezes"))}
+        bad = self.is_bad(report)
         share = 0.67
         arrived = self._number(report, "kbps") * 1000
         if self._number(report, "loss") > 0.1 and arrived > 0 and sending > 0:
@@ -130,18 +136,18 @@ class Quality:
                 return                               # nobody has that many screens
             self._seen[viewer] = (now, bad or aftermath)
             self._seen = {k: v for k, v in self._seen.items() if now - v[0] < FORGET_VIEWER}
-            for kept in (self._in_a_row, self._regular, self._jerks):
+            for kept in (self._in_a_row, self._regular, self._froze, self._jerks):
                 for gone in kept.keys() - self._seen.keys():
                     del kept[gone]
             # The page also sends a bare "it froze" beside its regular report of the same second. The regular one knows
-            # more and decides; when that one says nothing arrives, the picture died of an outage.
+            # more and decides, with the freeze counted in; when that one says nothing arrives, the picture died of an outage.
             last, outage = self._regular.get(viewer, (float("-inf"), False))
             if "kbps" in report:
                 self._regular[viewer] = (now, silent)
             elif now - last > 2.5:
                 outage = False
             elif not outage:
-                self._well_since = None
+                self._froze[viewer], self._well_since = now, None
                 return
             if aftermath:
                 self._well_since = None

@@ -506,3 +506,16 @@ def test_a_picture_that_died_in_an_outage_is_not_all_delivered():
         b.q.report("a", {"kbps": 16_000 if second < 8 else 0}, sending=16_000_000)
     b.q.report("a", {"freezes": 1}, sending=16_000_000)
     assert b.q.bitrate(16_000_000) < 16_000_000 and b.q._wall is None
+
+
+def test_a_freeze_told_beside_a_report_that_does_not_know_is_not_lost():
+    for bare_first in (True, False):
+        b = Bench()
+        rates = [b.q.bitrate(16_000_000)]
+        for _ in range(20):
+            b.now += 1
+            reports = [{"kbps": 0.5 * rates[-1] / 1000, "freezes": 0}, {"freezes": 1}]
+            for report in reversed(reports) if bare_first else reports:
+                b.q.report("a", report, sending=rates[-1])
+            rates.append(b.q.bitrate(16_000_000))
+        assert rates[-1] < 4_000_000 and rates == sorted(rates, reverse=True)
