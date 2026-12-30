@@ -444,3 +444,25 @@ def test_a_weak_link_that_only_freezes_is_met_too():
         link.trouble = 0
         link.run(900)
         assert link.trouble <= 60 and mean(link) > 0.65 * capacity, (capacity, link.trouble, mean(link))
+
+
+def test_a_stall_told_twice_is_still_a_stall():
+    """The page also sends a bare {"freezes": 1} while packets come but no whole picture does."""
+    b = Bench()
+    b.q.bitrate(16_000_000)
+    for _ in range(12):
+        b.now += 1
+        sending = b.q.bitrate(16_000_000)
+        b.q.report("a", {"freezes": 1, "queue_ms": 900, "kbps": 0.05 * sending / 1000}, sending=sending)
+        b.q.report("a", {"freezes": 1}, sending=sending)
+    assert b.q._wall is None and b.q.bitrate(16_000_000) >= 0.99 * quality.CALM
+
+
+def test_jerks_all_the_time_are_answered():
+    b = Bench()
+    b.q.bitrate(10_000_000)
+    for second in range(60):
+        b.now += 1
+        sending = b.q.bitrate(10_000_000)
+        b.q.report("a", {"kbps": 0.93 * sending / 1000, "freezes": second % 2}, sending=sending)
+    assert b.q.bitrate(10_000_000) < 7_000_000

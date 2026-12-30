@@ -33,6 +33,7 @@ PROVEN = 5.0                       # seconds without trouble that prove a bitrat
 CALM = 2_500_000
 LASTING = 5                        # bad reports in a row from one viewer, lost packets count twice. The page's
                                    # round trip time is measured every 2.5 s only, so one hiccup fills three
+JERKS, JERKS_IN = 4, 15.0          # so many freezes in so many seconds are trouble even when everything arrives
 RELAPSE = 6.0                      # trouble this soon after the bitrate went up: perhaps that was the reason
 
 LEAVE, ENTER = 0.05, 0.075         # bits per pixel: below the first a size falls apart, the second is plenty
@@ -72,6 +73,8 @@ class Quality:
         self.reason = ""
         self._wanted = 0            # what the shares above are shares of
         self._in_a_row: dict[str, int] = {}        # viewer -> bad reports since the last good one
+        self._arrived: dict[str, float] = {}       # viewer -> bits per second in the last report that said so
+        self._jerks: list[float] = []
         self._forget_hiccups()
         self._steps: list[tuple[int, int]] = []
         self._start_steps()
@@ -131,15 +134,25 @@ class Quality:
                 return
             self._in_a_row = {k: v for k, v in self._in_a_row.items() if k in self._seen}
             lossy = self._number(report, "loss") > 0.1
-            row = self._in_a_row[viewer] = self._in_a_row.get(viewer, 0) + (2 if lossy else 1) if bad else 0
+            self._arrived = {k: v for k, v in self._arrived.items() if k in self._seen}
+            # the page also sends a bare "it froze" beside its regular report: the same second, not one more
+            extra = viewer in self._arrived and not {"kbps", "loss", "queue_ms"} & report.keys()
+            if "kbps" in report:
+                self._arrived[viewer] = arrived
+            elif extra:
+                arrived = self._arrived[viewer]
+            weight = 0 if extra else 2 if lossy else 1
+            row = self._in_a_row[viewer] = self._in_a_row.get(viewer, 0) + weight if bad else 0
             if bad:
                 self._well_since = None
                 # too much for the connection, or did the connection only stumble?
                 known = self._wall is not None and self._failures > 0      # where the limit is
                 beyond = self._factor >= 0.95 * self._wall[0] if known else self._factor > self._proven * 1.02
                 for_long = row >= LASTING
-                clean = arrived > 0 and sending > 0 and self._number(report, "loss") <= 0.03
-                if clean and arrived >= 0.9 * sending and not for_long:
+                clean = ("kbps" in report or extra) and sending > 0 and self._number(report, "loss") <= 0.03
+                if clean and arrived >= 0.9 * sending:
+                    self._jerks = [t for t in self._jerks if now - t < JERKS_IN] + ([] if extra else [now])
+                if clean and arrived >= 0.9 * sending and not for_long and len(self._jerks) < JERKS:
                     return                           # all of it arrived, only not evenly: less would not help
                 # next to nothing arrived: the Wi-Fi stood still, which says nothing about what it carries otherwise
                 stall = clean and arrived < 0.35 * sending
@@ -154,7 +167,7 @@ class Quality:
                 carried = max(arrived / sending * self._factor, 1.1 * self._proven) if share < 0.67 else None
                 before = self._factor
                 if stall and lasting and self._wanted:
-                    share = min(0.67, max(CALM / self._wanted, 0.6 * arrived / sending * self._factor) / self._factor)
+                    share = min(1.0, max(CALM / self._wanted, 0.6 * arrived / sending * self._factor) / self._factor)
                 self._cut(now, "weak connection", share if lasting else 0.67, lasting, relapse, carried, stall)
                 if self._factor < before:
                     self._explain(report, sending, before, lasting, stall)

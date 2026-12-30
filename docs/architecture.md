@@ -139,7 +139,7 @@ Everything runs at `nice 10`, so a game wins every race for the CPU.
 **Bitrate.** `server/quality.py` decides how much of the wanted bitrate is used. Players report losses,
 freezes and queueing every second; the weakest live viewer decides, because there is one encode for
 everybody. A bad report cuts to a little under what got through, good ones raise it again, and a level that
-failed is left alone for a while, longer each time it fails again (15 s to 5 min). A Wi-Fi hiccup is not a full
+failed is left alone for a while, longer each time it fails again (15 s to 3 min). A Wi-Fi hiccup is not a full
 link: trouble at a bitrate that went well before, and that passes by itself, gives the bitrate back at once and never
 pushes it below 2.5 Mbit/s. When next to nothing arrived the Wi-Fi stood still, and when all of it arrived it only
 jerked; neither says what the link carries. Every cut is in the log with its reason (`journalctl --user -u streamframe
