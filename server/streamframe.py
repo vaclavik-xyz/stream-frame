@@ -51,6 +51,7 @@ import clip as clips
 import headpose
 import hotspot
 import network
+import pairing
 import quality
 import rtsp_push
 import settings as prefs
@@ -223,6 +224,7 @@ class Config:
     mediamtx_api: str = "http://127.0.0.1:9997"
     webrtc_url: str = ""               # MediaMTX's WebRTC page when it is not on this machine
     token: str = ""
+    control: str = "paired"            # who may change things: paired devices | open = everybody who may watch
     allow_host: str = ""               # extra names this page may be opened under, comma separated
     settings: str = "auto"             # where verified settings are stored; "" turns persistence off
     verbose: bool = False
@@ -1334,6 +1336,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     enc: Encoder
     ring: FrameRing
     runtime: Runtime
+    pairing: pairing.Pairing | None = None
     gaze: EyeSource | None = None
     gaze_rec: GazeRecorder | None = None
 
@@ -1381,6 +1384,57 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # inside a request handler is a dropped connection, not a 401. Compare bytes instead.
         return hmac.compare_digest(given.encode("utf-8"), token.encode("utf-8"))
 
+    def _from_headset(self) -> bool:
+        """A request made on the headset itself, not one that a proxy or a tunnel there passes on."""
+        host = self.headers.get("Host", "")
+        name = host[1:].split("]")[0] if host.startswith("[") else host.split(":")[0]
+        passed_on = any(h in self.headers for h in ("X-Forwarded-For", "X-Forwarded-Host", "Forwarded", "Via"))
+        try:
+            here = ipaddress.ip_address(self.client_address[0].removeprefix("::ffff:")).is_loopback
+        except ValueError:
+            here = False
+        return here and not passed_on and name.lower() in ("localhost", "127.0.0.1", "::1")
+
+    def _paired(self) -> str:
+        """The id of the paired device that asks, "" when it is none."""
+        for part in self.headers.get("Cookie", "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == pairing.COOKIE and self.pairing is not None:
+                return self.pairing.known(value)
+        return ""
+
+    def _may_control(self) -> bool:
+        """Watching is for everybody who gets here. Changing the stream is not."""
+        # with a token set, nobody without it comes this far (_authorized)
+        return self.cfg.control == "open" or bool(self.cfg.token) or self._from_headset() or bool(self._paired())
+
+    def _refuse_control(self, head: bool = False) -> None:
+        self._json({"error": "pair this device first: open the settings of the page", "pair": True}, 403, head=head)
+
+    def _pair(self, what: str, payload: dict) -> None:
+        """The requests under /api/pair."""
+        if self.pairing is None:
+            self._json({"error": "pairing is not available"}, 404)
+            return
+        try:
+            if what == "start":
+                self._json(self.pairing.start(pairing.device_name(self.headers.get("User-Agent", "")),
+                                              self.client_address[0].removeprefix("::ffff:")))
+            elif what == "cancel":
+                self.pairing.cancel(str(payload.get("id", "")))
+                self._json({"ok": True})
+            elif what == "forget":
+                if not self._may_control():
+                    self._refuse_control()
+                    return
+                self._json({"ok": self.pairing.forget(str(payload.get("device", "")))})
+            else:
+                secret = self.pairing.confirm(str(payload.get("id", "")), str(payload.get("code", "")))
+                self._json({"ok": True}, cookie=f"{pairing.COOKIE}={secret}; Path=/; Max-Age=31536000; "
+                                                "SameSite=Strict; HttpOnly")
+        except pairing.Refused as exc:
+            self._json({"error": str(exc), "wait": round(exc.wait)}, 429 if exc.wait else 409)
+
     def _send(self, data: bytes) -> int:
         """Write the whole buffer: with an unbuffered wfile a single write() may accept only part."""
         view = memoryview(data)
@@ -1393,11 +1447,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             total += sent
         return total
 
-    def _json(self, payload: dict, code: int = 200, head: bool = False) -> None:
+    def _json(self, payload: dict, code: int = 200, head: bool = False, cookie: str = "") -> None:
         body = json.dumps(payload).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
         self.end_headers()
         if not head:
             self._send(body)
@@ -1621,7 +1677,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         global LAST_REQUEST
         url = urlparse(self.path)
         query = parse_qs(url.query)
-        if url.path not in ("/api/settings", "/api/clip", "/api/quality", "/whep"):
+        pair = {"/api/pair": "confirm", "/api/pair/start": "start", "/api/pair/cancel": "cancel",
+                "/api/pair/forget": "forget"}.get(url.path)
+        if url.path not in ("/api/settings", "/api/clip", "/api/quality", "/whep") and not pair:
             self._json({"error": "not found"}, 404)
             return
         if not self._authorized(query):
@@ -1644,6 +1702,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             else:
                 self._json({"error": str(exc)}, 400)
                 return
+        if pair:
+            self._pair(pair, payload)
+            return
         if url.path == "/api/quality":
             LAST_REQUEST = time.time()
             if self.enc.uptime() < 5:
@@ -1660,6 +1721,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 self._json({"error": str(exc)}, 409)
                 return
             self._json({"ok": True, **result})
+            return
+        if not self._may_control():
+            self._refuse_control()
             return
         try:
             result = self.runtime.change(payload)
@@ -1712,12 +1776,24 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if not self._authorized(query):
             self._json({"error": "unauthorized"}, 401, head=head)
             return
+        if path == "/api/pair/code":              # for `python3 pairing.py`, on the headset only
+            if self._from_headset() and self.pairing is not None:
+                self._json(self.pairing.current() or {}, head=head)
+            else:
+                self._json({"error": "only on the headset itself"}, 403, head=head)
+            return
+        # a single clip stays open to whoever knows its name, which is whoever cut it
+        if (path in ("/gaze.csv", "/clips") or path.startswith("/recordings")) and not self._may_control():
+            self._refuse_control(head)
+            return
 
         LAST_REQUEST = time.time()
         self.enc.ensure()
 
         if path == "/api/settings":
-            self._json(self.runtime.describe(), head=head)
+            may, me = self._may_control(), self._paired()
+            devices = [{**d, "me": d["id"] == me} for d in self.pairing.devices()] if may and self.pairing else []
+            self._json({**self.runtime.describe(), "control": may, "devices": devices}, head=head)
             return
         if path == "/api/route":
             self._json(network.describe(self.client_address[0]), head=head)
@@ -1734,6 +1810,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if self.gaze_rec is not None:
                 gaze["csv"] = self.gaze_rec.info()
             self._json({"fps": round(fps, 1), "gaze": gaze, "record": self._record_status(),
+                        "code_shown": bool(self.pairing and self.pairing.screen and self.pairing.screen.busy),
                         "clip_window": self.cfg.clip_window, "picture": self._picture_state(),
                         **self.enc.status()}, head=head)
             return
@@ -1784,7 +1861,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if path in ("/", "/index.html"):
             self._page(head)
             return
-        if path.endswith(".m3u8"):
+        if path == "/live.m3u8":
             target = os.path.join(self.cfg.hls_dir, "live.m3u8")
             for _ in range(100):                  # wait for a *parseable* playlist, not just a file
                 try:
@@ -1804,8 +1881,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if path.endswith(".ts"):
             self._serve_file(os.path.join(self.cfg.hls_dir, os.path.basename(path)), head)
             return
-        if head:
-            self.send_error(405, "HEAD not supported here")
+        if path != "/live.m3u8":
+            # Never the folder itself: the gaze file and clips lie in it, and the base class takes any
+            # spelling of a path, "/gaze%2Ecsv" too
+            self._json({"error": "not found"}, 404, head=head)
             return
         super().do_GET()
 
@@ -2102,6 +2181,8 @@ def watchdog(cfg: Config, enc: Encoder, ring: FrameRing) -> None:
     while True:
         time.sleep(5)
         ticks += 1
+        if Handler.pairing is not None:
+            Handler.pairing.tick()                # a code nobody typed runs out
         if cfg.adapt and enc.alive() and ticks % 2 == 0 and not cfg.v4l2_device():
             # the compositor has to be producing full-rate frames: if the *game* runs at 40 fps,
             # the encoder will too, and that is not starvation — lowering the bitrate would only
@@ -2206,6 +2287,9 @@ def build_config(argv=None) -> Config:
     ap.add_argument("--mediamtx-api", default="http://127.0.0.1:9997")
     ap.add_argument("--webrtc-url", default=_env("WEBRTC", ""))
     ap.add_argument("--token", default=_env("TOKEN", ""))
+    ap.add_argument("--control", default=_env("CONTROL", "paired"), choices=("paired", "open"),
+                    help="who may change settings, the microphone and see recordings: devices paired with a code "
+                         "from the headset, or everybody who may watch. Whoever has the --token may either way")
     ap.add_argument("--allow-host", default=_env("ALLOW_HOST", ""),
                     help="extra host names the page may be opened under, e.g. behind a reverse proxy")
     ap.add_argument("--settings", default=_env("SETTINGS", "auto"),
@@ -2272,6 +2356,11 @@ def main(argv=None) -> int:
     runtime = Runtime(cfg, enc, ring)
     Handler.runtime = runtime
     runtime.start_gaze()
+    where = prefs.settings_path(cfg)
+    Handler.pairing = pairing.Pairing(
+        os.path.join(os.path.dirname(where), "paired.json") if where else None,
+        # beside the real layer only: SteamVR's own mirror (v4l2) goes on showing what is in the headset
+        pairing.Screen(find_tool("sfcode"), None if cfg.v4l2_device() else enc.request, ring, log), log=log)
     if enc.request is not None:
         enc.request.rest()                     # tell the layer there is somebody to ask, and nobody watching
     srv = Server((cfg.bind, cfg.port), Handler)
@@ -2292,6 +2381,8 @@ def main(argv=None) -> int:
         stopping.set()
         if keeper:
             keeper.stop()
+        if Handler.pairing.screen:
+            Handler.pairing.screen.clear()
         enc.shutdown()
         runtime.shutdown()
         # shutdown() waits for serve_forever() to return: calling it from this thread deadlocks

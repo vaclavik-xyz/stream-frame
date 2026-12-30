@@ -186,6 +186,22 @@
   #panel .pfoot { padding:12px 18px calc(14px + env(safe-area-inset-bottom));
     background:rgba(13,15,19,.96); border-top:1px solid rgba(255,255,255,.07); }
   #panel .actions { display:flex; gap:8px; }
+  #panel .pair { margin:2px 0 18px; padding:14px; border-radius:12px; background:var(--accent-soft); border:1px solid rgba(127,227,187,.3); }
+  #panel .pair h3 { margin:0 0 6px; font-size:13px; font-weight:600; }
+  #panel .pair p { margin:0 0 11px; color:#c9ccd5; font-size:12px; line-height:1.45; }
+  #panel .pair p.oops { margin:8px 0; color:#fca5a5; text-align:center; }
+  #panel .pair p.oops:empty { display:none; }
+  #panel .pair p.left { margin:8px 0; color:var(--dim); font:11px/1 ui-monospace,Menlo,monospace; text-align:center; }
+  #panel .pair input { box-sizing:border-box; width:100%; padding:11px; border-radius:10px; border:1px solid var(--stroke-hi); background:rgba(0,0,0,.35);
+                       color:var(--fg); font:600 24px/1.1 ui-monospace,Menlo,monospace; letter-spacing:.18em; text-align:center; }
+  #panel .pair button { width:100%; font:500 13px/1 inherit; padding:12px; border-radius:10px; cursor:pointer; color:var(--fg);
+                        background:rgba(127,227,187,.2); border:1px solid rgba(127,227,187,.42); }
+  #panel .pair button.plain { background:none; border-color:var(--stroke-hi); color:var(--dim); }
+  #panel .pair button:disabled { opacity:.45; cursor:default; }
+  #panel .devices div { display:flex; align-items:center; justify-content:space-between; gap:12px; margin:0 0 8px; font-size:12px; color:#c9ccd5; }
+  #panel .devices button { font:500 11.5px/1 inherit; padding:8px 10px; border-radius:8px; cursor:pointer; color:var(--fg);
+                           background:rgba(255,255,255,.05); border:1px solid var(--stroke-hi); }
+  #panel-body.locked .row, #panel-body.locked .toggle { opacity:.45; }
   #panel .actions button { flex:1; font:500 13px/1 inherit; padding:12px; border-radius:10px; cursor:pointer;
     border:1px solid var(--stroke-hi); background:rgba(255,255,255,.05); color:var(--fg);
     transition:background .16s var(--ease); }
@@ -722,7 +738,8 @@
       // the playlist keeps rolling from the last frames, so the server is the only honest clock
       const pic = j.picture || {};
       const way = describeRoute();
-      if (pic.frozen && pic.age != null) showStale("picture frozen — last frame " + pic.age.toFixed(0) + " s ago");
+      if (j.code_shown) showStale("Paused for a moment: a pairing code is on show in the headset.");
+      else if (pic.frozen && pic.age != null) showStale("picture frozen — last frame " + pic.age.toFixed(0) + " s ago");
       else if (mode === "hls" && !wantHls && v.currentTime > 0) showStale("Delayed picture: live video did not get through (" +
         (slowWhy || "not supported here") + "). " + (way.advice || "Trying again every few seconds."));
       else if (way.advice) showStale(way.advice);
@@ -1154,6 +1171,10 @@
   function buildForm(data) {
     const s = data.settings, lim = data.limits;
     panelBody.textContent = "";
+    clearInterval(pairTimer);
+    const may = data.control !== false;                   // an older daemon does not say
+    panelApply.hidden = !may;
+    if (!may) panelBody.appendChild(pairSection());
 
     panelBody.appendChild(section("Picture"));
     panelBody.appendChild(slider("bitrate", "bitrate", Math.round(lim.bitrate.min / 1048576),
@@ -1211,7 +1232,96 @@
         })
         .catch(() => { shareInfo = {}; });
     }
+    if (may && (data.devices || []).length) {
+      panelBody.appendChild(section("Paired devices"));
+      panelBody.appendChild(devicesSection(data.devices));
+    }
+    // the values are worth seeing either way
+    if (!may) panelBody.querySelectorAll("[data-name]").forEach((el) => { el.disabled = true; });
+    panelBody.classList.toggle("locked", !may);
   }
+
+  // Everybody may watch; changing things takes a device that was paired with a code from the headset.
+  let pairing = null, pairTimer = null, pairOops = "";      // the last: said beside the field, a phone's keyboard hides the foot
+  async function pairPost(path, body) {
+    const res = await fetch(qs(path), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+    const answer = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error((answer.error || "http " + res.status) +
+      (answer.wait ? " — try again in " + (answer.wait > 90 ? Math.ceil(answer.wait / 60) + " min" : answer.wait + " s") : ""));
+    return answer;
+  }
+
+  function pairSection() {
+    const box = document.createElement("div");
+    box.className = "pair";
+    const add = (tag, text, cls) => { const el = document.createElement(tag); if (text) el.textContent = text; if (cls) el.className = cls; box.appendChild(el); return el; };
+    clearInterval(pairTimer);
+    const oops = document.createElement("p");
+    oops.className = "oops"; oops.setAttribute("role", "alert"); oops.textContent = pairOops; pairOops = "";
+    if (!pairing) {
+      add("h3", "Pair this device to change things");
+      add("p", "Watching needs nothing. To change settings, a code appears in the headset and you type it here, once for each device.");
+      box.appendChild(oops);
+      const go = add("button", "show a code in the headset");
+      go.onclick = async () => {
+        go.disabled = true; go.textContent = "asking the headset…";
+        try { pairing = await pairPost("api/pair/start"); pairing.end = Date.now() + pairing.seconds * 1000; }
+        catch (err) { pairOops = err.message; }
+        redraw();
+      };
+      return box;
+    }
+    add("h3", "Type the code");
+    add("p", pairing.shown ? "It is in front of whoever wears the headset. The stream stands still while it shows, so that nobody can read it there."
+      : "It cannot be shown in the headset right now. On the headset, run: python3 ~/stream-frame/server/pairing.py");
+    const code = add("input");
+    code.inputMode = "numeric"; code.autocomplete = "one-time-code"; code.maxLength = 7; code.placeholder = "000 000";
+    code.setAttribute("aria-label", "pairing code");
+    box.appendChild(oops);
+    const left = add("p", "", "left");
+    const tick = () => {
+      const s = Math.max(0, Math.round((pairing.end - Date.now()) / 1000));
+      left.textContent = s + " s left";
+      if (!s) { clearInterval(pairTimer); pairing = null; pairOops = "time is up, ask for a new code"; redraw(); }
+    };
+    tick(); pairTimer = setInterval(tick, 1000);
+    const send = async () => {
+      if (code.value.replace(/\s/g, "").length !== 6) return;
+      code.disabled = true;
+      try {
+        await pairPost("api/pair", { id: pairing.id, code: code.value });
+        clearInterval(pairTimer); pairing = null;
+        await openPanel(); note("paired — this device may change things now", "ok");
+      } catch (err) {
+        code.disabled = false; code.value = ""; code.focus(); oops.textContent = err.message;
+        if (/new/.test(err.message)) { pairing = null; pairOops = err.message; redraw(); }
+      }
+    };
+    code.addEventListener("input", send);
+    const stop = add("button", "cancel", "plain");
+    stop.onclick = () => { pairPost("api/pair/cancel", { id: pairing.id }).catch(() => {}); pairing = null; note(""); redraw(); };
+    setTimeout(() => code.focus(), 0);
+    return box;
+  }
+
+  function devicesSection(devices) {
+    const box = document.createElement("div");
+    box.className = "devices";
+    devices.forEach((d) => {
+      const row = document.createElement("div"), name = document.createElement("span"), off = document.createElement("button");
+      name.textContent = d.name + (d.me ? " (this one)" : "") + (d.since ? " · " + new Date(d.since * 1000).toLocaleDateString() : "");
+      off.textContent = "remove"; off.setAttribute("aria-label", "remove " + d.name);
+      off.onclick = async () => {
+        off.disabled = true;
+        try { await pairPost("api/pair/forget", { device: d.id }); await openPanel(); } catch (err) { note(err.message, "err"); off.disabled = false; }
+      };
+      row.append(name, off); box.appendChild(row);
+    });
+    return box;
+  }
+
+  const note = (text, kind) => { panelState.textContent = text; panelState.className = "state" + (kind ? " " + kind : ""); };
+  const redraw = () => { if (spec) buildForm(spec); };
 
   function readForm() {
     const values = {};
@@ -1237,7 +1347,7 @@
       if (!res.ok) throw new Error("http " + res.status);
       spec = await res.json();
       buildForm(spec);
-      panelState.textContent = spec.persisted
+      panelState.textContent = spec.control === false ? "" : spec.persisted
         ? "remembered in " + spec.persisted
         : "not remembered (memory only)";
     } catch (err) {
@@ -1271,6 +1381,7 @@
         body: JSON.stringify(diff),
       });
       const body = await res.json();
+      if (body.pair) { spec.control = false; spec.devices = []; }            // removed from the list meanwhile
       if (!res.ok) throw new Error(body.error || ("http " + res.status));
       spec.settings = body.settings;
       buildForm(spec);

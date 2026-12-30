@@ -12,7 +12,7 @@ MANIFEST    := layer/vrcap_layer.json
 # the hardware encoder helper: Linux only, optional, and quick only with the CPU's dot product
 SFENC_ARCH  ?= $(if $(filter aarch64,$(shell uname -m)),-march=armv8.2-a+dotprod,)
 
-.PHONY: all layer layer-test sfenc sfpose steady-test test lint run install install-layer install-units clean
+.PHONY: all layer layer-test sfenc sfpose sfcode steady-test test lint run install install-layer install-units clean
 
 all: layer
 
@@ -45,9 +45,17 @@ build/sfenc: native/sfenc.c native/steady.h native/sfpose.h
 # tells sfenc where the headset looks; finds OpenVR at run time, so it builds anywhere
 sfpose: build/sfpose
 
-build/sfpose: native/sfpose.c native/sfpose.h
+build/sfpose: native/sfpose.c native/sfpose.h native/openvr_min.h
 	@mkdir -p build
 	$(CC) -O2 -Wall -Wextra -o $@ $< -lm -ldl
+	@echo "built $@"
+
+# shows a pairing code in the headset
+sfcode: build/sfcode
+
+build/sfcode: native/sfcode.c native/openvr_min.h
+	@mkdir -p build
+	$(CC) -O2 -Wall -Wextra -o $@ $< -ldl
 	@echo "built $@"
 
 steady-test: build/test_steady
@@ -85,9 +93,9 @@ install-layer: layer
 	install -m 644 $(MANIFEST) $(PREFIX)/layer/vrcap_layer.json
 	@echo "layer installed to $(PREFIX)/layer — see docs/install.md to register it"
 
-install-units: $(if $(filter Linux,$(shell uname -s)),sfenc sfpose,)
+install-units: $(if $(filter Linux,$(shell uname -s)),sfenc sfpose sfcode,)
 	install -d $(PREFIX)/bin $(PREFIX)/config $(PREFIX)/server/web $(PREFIX)/systemd
-	for tool in sfenc sfpose; do if [ -f build/$$tool ]; then install -m 755 build/$$tool $(PREFIX)/bin/$$tool; fi; done
+	for tool in sfenc sfpose sfcode; do if [ -f build/$$tool ]; then install -m 755 build/$$tool $(PREFIX)/bin/$$tool; fi; done
 	install -m 755 server/streamframe.py $(PREFIX)/server/streamframe.py
 	install -m 644 server/settings.py $(PREFIX)/server/settings.py
 	install -m 644 server/gaze.py $(PREFIX)/server/gaze.py
@@ -97,6 +105,7 @@ install-units: $(if $(filter Linux,$(shell uname -s)),sfenc sfpose,)
 	install -m 644 server/quality.py $(PREFIX)/server/quality.py
 	install -m 644 server/view.py $(PREFIX)/server/view.py
 	install -m 644 server/headpose.py $(PREFIX)/server/headpose.py
+	install -m 644 server/pairing.py $(PREFIX)/server/pairing.py
 	install -m 644 server/capture_request.py $(PREFIX)/server/capture_request.py
 	install -m 644 server/rtsp_push.py $(PREFIX)/server/rtsp_push.py
 	install -m 644 server/vrstreamd.py $(PREFIX)/server/vrstreamd.py   # alias for existing units

@@ -27,13 +27,31 @@ live viewers stay connected, the open MP4 chunk is closed properly and a new one
 `gaze` only starts or stops the reader, so the picture never notices. `steady`, `level` and `fov` need the
 real lens (`docs/architecture.md`); the panel shows them only while a stream uses it.
 
+## Who may change it
+
+Everybody who reaches the page may watch and see the settings. Changing them, the recordings, the list of clips and
+the gaze file take a paired device (`server/pairing.py`):
+
+1. "Show a code in the headset" stops the capture, waits until the compositor hands over no more frames, and
+   only then shows six digits in front of the wearer (`bin/sfcode`, an overlay of SteamVR). What the headset
+   shows is what the stream shows, so without that the one who asks could read the code there.
+2. The code disappears after a minute and the stream goes on; it is good for 90 seconds, five guesses and the one browser that asked. After three requests that came
+   to nothing the next one has to wait, a minute at first, a quarter of an hour in the end.
+3. The browser gets a cookie for a year. `~/.config/streamframe/paired.json` keeps only its hash; the devices
+   are listed at the end of the settings and can be removed there. The cookie belongs to one address:
+   `frame.local` and `192.168.…` are paired separately.
+
+No code is needed on the headset itself (`http://localhost:8101/`) and with the `--token`. When the code cannot
+be shown, `python3 ~/stream-frame/server/pairing.py` prints it on the headset. `--control open` or
+`STREAMFRAME_CONTROL=open` turns all of this off. The page is plain HTTP: somebody who can listen in on the
+network can copy the cookie, so on a network you do not trust use the tailnet or a proxy with HTTPS.
+
 ## The microphone
 
 `mic` mixes the microphone of the headset into the sound of the stream, for viewers and for recordings alike.
 It is off, and it goes off again when the last viewer leaves or the daemon restarts; it is never written to
 the settings file. Anybody who may change settings can switch it on, so the headset plays a short sound
-whenever it goes on or off, and the player shows "mic" while it is live. Set `--token` when people you do not
-know share the network.
+whenever it goes on or off, and the player shows "mic" while it is live. It takes a paired device.
 
 ## What a change does, in order
 

@@ -21,18 +21,26 @@ address or a local name (`--allow-host` adds one).
 
 ## Authentication
 
-There is none by default. That is a deliberate trade: the tool exists to get a
-picture from one room to another in under a second, and a password prompt on a
-TV gets in the way.
+Watching needs none by default. That is a deliberate trade: the tool exists to
+get a picture from one room to another in under a second, and a password prompt
+on a TV gets in the way.
+
+Changing the stream does. Settings, the microphone, recordings, the list of
+clips and the gaze file are for devices paired once with a six-digit code that
+appears inside the headset (`docs/settings.md`). The capture stops while it
+shows, because viewers see what the headset shows. The code is good for 90
+seconds, five guesses and the browser that asked. Requests made on the headset
+itself need no code, and neither does whoever has the `--token`.
+`--control open` turns pairing off.
 
 If you pass `--token` (or set `TOKEN` in the environment), every request must carry it,
 either as `?token=...` or in the `streamframe_token` cookie the page sets for
 you. Three routes stay open on purpose: `/wake` (MediaMTX calls it to start the
 encoder on demand), `/qr.js` (a `<script src>` cannot carry a header) and
-`/healthz`. The WebRTC handshake needs the token like everything else. When no token is configured, nothing is gated at all.
+`/healthz`. The WebRTC handshake needs the token like everything else.
 
 Be aware of the limits of that: an HTTP token is sent in cleartext, it shows up
-in access logs and in browser history, and the cookie is not marked `Secure`
+in access logs and in browser history, and neither cookie is marked `Secure`
 because the server speaks plain HTTP. Treat it as a lock on a door inside the
 house, not as a fence.
 
@@ -41,7 +49,7 @@ house, not as a fence.
 - A home LAN or a private tailnet.
 - A phone hotspot with a password you control.
 
-Do not expose it to the internet. There is no rate limiting, no TLS, and the
+Do not expose it to the internet. Apart from pairing there is no rate limiting, there is no TLS, and the
 media paths are not designed to be attacked.
 
 ## What it does with your data
