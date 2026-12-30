@@ -429,7 +429,10 @@
   function attachHls() {
     restarting = false;
     v.srcObject = null;
-    v.src = qs("live.m3u8?" + (asPerson() ? "person=1&" : "") + "t=" + Date.now());
+    const attach = () => { v.src = qs("live.m3u8?t=" + Date.now()); };
+    // said once, on the side: the player asks for the playlist's address again and again, wish and all
+    if (asPerson()) { fetch(qs("status?watching=1&person=1")).catch(() => {}).then(() => { if (mode === "hls" && !dozing && !resting) { attach(); v.play().catch(() => {}); } }); return; }
+    attach();
     lastMove = Date.now(); lastTime = -1;
     const p = v.play();
     if (p && p.catch) p.catch((e) => { if (e.name === "NotAllowedError") say("tap the video to start"); });
@@ -758,10 +761,11 @@
     if (document.hidden || !resting) return;
     resting = restarting = false; hiddenSince = 0;
     person = true; woken = Date.now();
+    if (gazeOn) gazeSet(true);
+    refreshRoute();
     if (dozing) { doze(false); pollStatus(); return; }
     if (mode === "hls") attachHls(); else startWebrtc();
-    if (gazeOn) gazeSet(true);
-    pollStatus(); refreshRoute();
+    pollStatus();
   });
 
   // a frozen HTTP stream does not always fire an error - watch the clock
@@ -1029,7 +1033,7 @@
     document.getElementById("clip").classList.toggle("off", status.clip_window === 0);
     chipMic.classList.toggle("off", !status.mic);
     const rec = status.record || {};
-    const on = !!(rec.enabled && status.encoder);
+    const on = !!(rec.enabled && status.encoder && !rec.waiting);
     chipRec.classList.toggle("off", !on);
     if (on && rec.since) {
       const t = Math.max(0, Math.floor(Date.now() / 1000 - rec.since));

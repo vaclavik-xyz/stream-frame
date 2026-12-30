@@ -325,6 +325,7 @@ def test_a_resting_stream_is_woken_by_people_only(site, monkeypatch):
     assert site("GET", "/status?watching=1")[1]["resting"] is True
     code, answer, _ = site("POST", "/whep", {"sdp": "x"})
     assert code == 503 and answer["resting"] and site("GET", "/live.m3u8")[0] == 503 and not woken
+    assert site("GET", "/wake")[1] == {"waking": False} and not woken          # an RTSP player reconnecting
     site("GET", "/")
     assert site("GET", "/live.m3u8?person=1")[0] == 503 and len(woken) == 2
 

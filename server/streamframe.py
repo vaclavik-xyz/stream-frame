@@ -164,11 +164,11 @@ def record_files(directory: str) -> list[dict]:
 KEEP_FREE = 2 * 1024 ** 3            # games and SteamOS need the last two gigabytes more than a recording does
 
 
-def disk_nearly_full(directory: str) -> bool:
+def disk_free(directory: str) -> float:
     try:
-        return shutil.disk_usage(directory).free < KEEP_FREE
+        return shutil.disk_usage(directory).free
     except OSError:
-        return False
+        return math.inf              # not there yet, or not to be asked: no reason to stop
 
 
 def prune_recordings(directory: str, limit: int) -> int:
@@ -221,6 +221,7 @@ class Config:
     adapt: bool = True                 # lower the bitrate once if the encoder cannot keep up
     record: str = ""                   # "" = off, "auto" = ~/streamframe-recordings, or a directory
     record_time: int = 300             # seconds per file; the mp4 is only playable once closed
+    disk_full: bool = False            # recording is on, but waits for room on the disk
     record_limit: str = "20G"          # oldest files are pruned past this
     shm: str = RING_PATH
     want: str = "auto"                 # requests for the layer: a path, "" = none, auto = beside the usual ring
@@ -275,6 +276,9 @@ class Config:
         if value == "auto":
             return os.path.expanduser("~/streamframe-recordings")
         return os.path.expanduser(value)
+
+    def gaze_limit_bytes(self) -> int:
+        return 0 if self.gaze_limit.strip() == "0" else mem_suffix(self.gaze_limit)
 
     def record_limit_bytes(self) -> int:
         try:
@@ -722,7 +726,7 @@ class Encoder:
         if audio:
             codecs += ["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]
         playlist = os.path.join(cfg.hls_dir, "live.m3u8")
-        rec = cfg.record_dir()
+        rec = None if cfg.disk_full else cfg.record_dir()
         if not rec:
             return cmd + maps + codecs + [
                 "-f", "hls", "-hls_time", str(cfg.hls_time), "-hls_list_size", str(cfg.hls_window),
@@ -1291,7 +1295,7 @@ class Runtime:
         rec = None
         csv_path = self.cfg.gaze_csv_path()
         if csv_path:
-            rec = GazeRecorder(csv_path, limit=mem_suffix(self.cfg.gaze_limit))
+            rec = GazeRecorder(csv_path, limit=self.cfg.gaze_limit_bytes())
             if rec.start():
                 src.on_sample = rec.write
                 log(f"gaze: recording to {csv_path}")
@@ -1594,7 +1598,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if not directory:
             return {"enabled": False}
         files = record_files(directory)
-        return {"enabled": True, "dir": directory, "files": len(files),
+        return {"enabled": True, "waiting": "the disk is nearly full" if self.cfg.disk_full else "",
+                "dir": directory, "files": len(files),
                 "bytes": sum(f["bytes"] for f in files), "limit": self.cfg.record_limit_bytes(),
                 # wall clock of the running session: what the REC timer counts from
                 "since": int(self.enc.started_at) if getattr(self.enc, "started_at", 0) else None}
@@ -1853,11 +1858,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._asset(os.path.join(HERE, "web", path.lstrip("/")), ctype, head, max_age=86400)
             return
         if path == "/wake":                       # MediaMTX runOnDemand target, no token needed
-            if self.rest is not None:
-                self.rest.person()
-            self.enc.ensure()
+            # an RTSP player that reconnects by itself is no person, and must not end the rest every ten minutes
+            if not self._resting():
+                self.enc.ensure()
             LAST_REQUEST = time.monotonic()
-            self._json({"waking": True}, head=head)
+            self._json({"waking": not self._resting()}, head=head)
             return
         if not self._authorized(query):
             self._json({"error": "unauthorized"}, 401, head=head)
@@ -2312,11 +2317,14 @@ def watchdog(cfg: Config, enc: Encoder, ring: FrameRing) -> None:
                 removed = prune_recordings(rec_dir, cfg.record_limit_bytes())
                 if removed:
                     log(f"record: pruned {removed} old chunk(s) to stay under {cfg.record_limit}")
-                if enc.alive() and disk_nearly_full(rec_dir):
-                    # whatever fills the disk, older recordings are not the price for it
-                    log(f"record: less than {fmt_size(KEEP_FREE)} left on the disk, recording stops")
-                    cfg.record = ""
-                    enc.restart()
+                # Whatever fills the disk, older recordings are not the price for it: only stop adding to them.
+                # It goes on when there is twice the room, not at the first megabyte
+                full = disk_free(rec_dir) < KEEP_FREE * (2 if cfg.disk_full else 1)
+                if full != cfg.disk_full:
+                    log(f"record: {'less than ' + fmt_size(KEEP_FREE) + ' left on the disk, waiting' if full else 'there is room again'}")
+                    cfg.disk_full = full
+                    if enc.alive():
+                        enc.restart()
         try:
             if not enc.wanted():
                 continue
@@ -2414,8 +2422,8 @@ def build_config(argv=None) -> Config:
     if a.no_settings:
         a.settings = ""
     mem_suffix(a.bitrate)                      # fail fast on a bad bitrate
-    mem_suffix(a.gaze_limit)
     cfg = Config(**{k: v for k, v in vars(a).items() if k in Config.__dataclass_fields__})
+    cfg.gaze_limit_bytes()                     # the same
     if cfg.source not in ("ring", "") and not cfg.v4l2_device():
         raise SystemExit(f"--source must be 'ring' or 'v4l2:<device>', got {cfg.source!r}")
     if cfg.layout is None:
@@ -2493,6 +2501,10 @@ def main(argv=None) -> int:
         if stopping.is_set():
             return
         stopping.set()
+        # nobody else ends a daemon that hangs on its way out (SendSIGKILL=no in the unit)
+        last = threading.Timer(15, os._exit, (1,))
+        last.daemon = True
+        last.start()
         if keeper:
             keeper.stop()
         if Handler.pairing.screen:

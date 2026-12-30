@@ -67,6 +67,14 @@ def test_a_microphone_is_never_remembered(tmp_path):
     assert prefs.load(str(path)) == {"fps": 72}                       # nor believed when somebody wrote it there
 
 
+def test_recording_that_was_never_chosen_is_not_carried_over(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"version": 1, "settings": {"record": True, "fps": 72}}))       # as 0.1 and 0.2 wrote it
+    assert prefs.load(str(path)) == {"fps": 72}
+    prefs.save(str(path), {"record": True, "fps": 72})
+    assert prefs.load(str(path)) == {"record": True, "fps": 72}
+
+
 def test_layout_must_be_one_the_encoder_knows():
     assert prefs.validate({"layout": "stereo"})["layout"] == "stereo"
     with pytest.raises(ValueError, match="layout has to be one of"):

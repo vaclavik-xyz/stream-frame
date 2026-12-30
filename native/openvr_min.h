@@ -1,7 +1,7 @@
 // openvr_min.h — the little that our clients of SteamVR share: finding the library, connecting, leaving.
 //
 // A client must be ended with SIGTERM and given time. It shares locks with SteamVR's server, and one that is
-// killed while it holds such a lock can take SteamVR down with it. So nobody kills it (KillMode=process in
+// killed while it holds such a lock can take SteamVR down with it. So nobody kills it (SendSIGKILL=no in
 // systemd/streamframe.service), and it leaves by itself when whoever started it is gone. The library is loaded at run time, so this
 // builds anywhere and does without it where there is none.
 #ifndef OPENVR_MIN_H

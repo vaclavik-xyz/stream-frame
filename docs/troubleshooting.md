@@ -16,7 +16,8 @@ Look at the bottom left corner: it says how late, over which way. `t` shows the 
 
 ## The page loads, the video never starts
 
-`/status` first: `fps` near 0 means the compositor is not presenting — the headset is off the head, or
+`/status?watching=1` first, twice, a few seconds apart (a plain `/status` wakes nothing, so it shows 0 while
+nobody watches): `fps` near 0 means the compositor is not presenting — the headset is off the head, or
 SteamVR is not running. The layer only mirrors frames that are being presented; there is nothing to
 capture on an idle compositor.
 
@@ -151,10 +152,10 @@ look like a live stream — the page cannot tell either, because the segments ar
 Ask the server, which is the only honest clock:
 
 ```bash
-curl -s http://<host>:8101/status | python3 -m json.tool | grep -A4 picture
+curl -s 'http://<host>:8101/status?watching=1' | python3 -m json.tool | grep -A4 picture
 ```
 
-`picture.age` is seconds since a frame was handed to the encoder; `frozen` turns true past 2 s. The player
+Run it twice when nobody was watching. `picture.age` is seconds since a frame was handed to the encoder; `frozen` turns true past 2 s. The player
 shows the same thing as an amber banner ("picture frozen — last frame N s ago"). If `seq` stops moving
 while the headset is worn, the compositor is not presenting: a game that switched to a still menu, a
 compositor hang, or a display that went to sleep. `torn` counts frames refused because the writer

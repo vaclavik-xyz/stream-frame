@@ -26,9 +26,11 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 - **A new installation records nothing.** The service used to write the video (up to 20 GB) and the gaze file from
   the first day. Now recording starts when you switch it on in the settings. An update changes the service of
-  an existing installation too: if you want the gaze file, add `--gaze-csv` to it again.
-- The gaze file takes at most 200 MB together with the one before it (`--gaze-limit`), and a recording stops
-  when less than 2 GB are left on the disk.
+  an existing installation too: switch the recording on in the settings if you want it, and add `--gaze-csv` to
+  the service for the gaze file. New recordings go to `~/streamframe-recordings`; those in `~/recordings` stay
+  where they are, and nothing deletes them any more.
+- The gaze file takes at most 200 MB together with the one before it (`--gaze-limit`), and a recording waits
+  while less than 2 GB are left on the disk.
 - Asking for `/status` no longer starts the encoder. `/status?watching=1` does what `/status` did.
 
 ### Fixed

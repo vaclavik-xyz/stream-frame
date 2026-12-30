@@ -3,6 +3,8 @@ import collections
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
 
 import gaze  # noqa: E402
@@ -51,15 +53,27 @@ def test_a_full_disk_stops_the_recording_and_deletes_nothing(tmp_path, monkeypat
         pass
 
     def run(free):
-        ticks = iter(range(7))
+        ticks = iter(range(6))
+        did.clear()
         monkeypatch.setattr(vs.shutil, "disk_usage", lambda d: usage(100, 0, free))
         monkeypatch.setattr(vs.time, "sleep", lambda s: next(ticks, None) is None and (_ for _ in ()).throw(Done))
         try:
             vs.watchdog(cfg, Enc(), None)
         except Done:
             pass
-        return "restart" in did
+        return "restart" in did, cfg.disk_full
 
-    assert not run(vs.KEEP_FREE + 1) and cfg.record_dir()
-    assert run(vs.KEEP_FREE - 1) and not cfg.record_dir()
-    assert len(list(tmp_path.glob("rec-*.mp4"))) == 3
+    records = lambda: any("rec-" in part for part in vs.Encoder(cfg, vs.FrameRing("/x")).mux_cmd(0, 0.0))  # noqa: E731
+    assert run(vs.KEEP_FREE + 1) == (False, False) and records()
+    assert run(vs.KEEP_FREE - 1) == (True, True) and not records()
+    assert cfg.record_dir() == str(tmp_path)                       # so what is there can still be fetched
+    assert run(vs.KEEP_FREE + 1) == (False, True)                  # not back and forth
+    assert run(vs.KEEP_FREE * 2 + 1) == (True, False) and records()
+    assert len(list(tmp_path.glob("rec-2026*.mp4"))) == 3
+
+
+def test_no_limit_for_the_gaze_file_is_a_limit_too():
+    assert vs.build_config(["--gaze-limit", "0"]).gaze_limit_bytes() == 0
+    assert vs.build_config([]).gaze_limit_bytes() == 200 * 1024 ** 2
+    with pytest.raises(ValueError):
+        vs.build_config(["--gaze-limit", "much"])
