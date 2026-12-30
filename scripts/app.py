@@ -17,7 +17,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -165,13 +164,7 @@ def addresses() -> list[str]:
     order = {"lan": 0, "hotspot": 1, "tailnet": 2}
     found = sorted((a for a in fetch("/api/route").get("addresses", []) if a.get("kind") in order and ":" not in a["address"]),
                    key=lambda a: order[a["kind"]])
-    return [f"http://{a['address']}:{port()}/{key()}" for a in found]
-
-
-def key() -> str:
-    """What the address needs at its end when the page is protected."""
-    secret = token()
-    return "?token=" + urllib.parse.quote(secret, safe="") if secret else ""
+    return [f"http://{a['address']}:{port()}/" for a in found]
 
 
 def layer_in_use(prefix: Path) -> bool | None:
@@ -203,12 +196,16 @@ def version(folder: Path) -> str:
 
 def show_address(ui: Windows, first: str = "") -> None:
     where = addresses()
-    name = f"http://{socket.gethostname().split('.')[0]}.local:{port()}/{key()}"
+    name = f"http://{socket.gethostname().split('.')[0]}.local:{port()}/"
     if not where:
         ui.tell(first + f"This headset has no network right now. Once it has one, open {name} on another device.")
         return
-    ui.tell(first + "Open this address on a TV, phone or computer in the same network:\n\n"
-            + where[0] + f"\n\nOr by name: {name}\n\nThe next window has it as a code for the camera of a phone.")
+    text = f"{first}Open this address on a TV, phone or computer in the same network:\n\n{where[0]}\n\nOr by name: {name}\n\n"
+    if token():
+        # never the token itself: this window is in the headset, and so in the stream for everybody to read
+        ui.tell(text + "The page is protected. Add ?token= and your token to the address there.")
+        return
+    ui.tell(text + "The next window has it as a code for the camera of a phone.")
     with contextlib.suppress(ValueError):                 # a token can be longer than a code holds
         ui.picture(qrpng.png(where[0]), "Scan to watch")
 

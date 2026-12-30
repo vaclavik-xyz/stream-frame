@@ -67,7 +67,7 @@ def test_installing_shows_the_address_and_asks_before_steamvr_goes(box):
     ui = Answers(True, "now")
     assert app.setup(ui, source, prefix) == 0
     assert "Install Stream Frame 9.1" in ui.asked[0] and "SteamVR has to start once more" in ui.asked[1]
-    assert "http://192.168.0.10:8101/" in ui.told[0][1] and ui.pictures[0][0][:4] == b"\x89PNG"
+    assert "http://192.168.0.10:8101/" in ui.told[0][1] and ui.pictures[0][0] == qrpng.png("http://192.168.0.10:8101/")
     assert calls[0][0] == "start" and calls[-1] == ("--no-block", "restart", "steamvr.service")
 
 
@@ -120,9 +120,12 @@ def test_a_picture_that_is_sent_is_not_called_nothing(box, monkeypatch):
     assert "Nobody is watching" in app.state()[1]
 
 
-def test_a_protected_page_shows_the_address_that_works(box, monkeypatch):
-    monkeypatch.setattr(app, "token", lambda: "a&b c")
-    assert app.addresses()[0] == "http://192.168.0.10:8101/?token=a%26b%20c"
+def test_the_token_never_shows_in_the_headset(monkeypatch, box):
+    """What the headset shows is in the stream, which not every viewer needs the token for."""
+    monkeypatch.setattr(app, "token", lambda: "s3cret")
+    ui = Answers()
+    app.show_address(ui)
+    assert "is protected" in ui.told[0][1] and "s3cret" not in str(ui.told) and not ui.pictures
 
 
 @pytest.mark.skipif(not Path("/proc/self/environ").exists(), reason="needs /proc")
