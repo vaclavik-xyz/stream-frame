@@ -25,6 +25,7 @@ class CaptureRequest:
         self._seq = 0
         self._what: tuple = (0, 60, 1440, 0.0, 0.0, 1.0, 1.0)
         self._lock = threading.Lock()
+        self.held = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -47,6 +48,18 @@ class CaptureRequest:
             self._what = (0, *self._what[1:])
             self._write()
 
+    def hold(self) -> None:
+        """Capture nothing, whatever else is asked for, until `release`: something is on show in the headset
+        that must not be in the stream."""
+        with self._lock:
+            self.held = True
+            self._write()
+
+    def release(self) -> None:
+        with self._lock:
+            self.held = False
+            self._write()
+
     def close(self) -> None:
         self._stop.set()
         self.rest()
@@ -60,6 +73,8 @@ class CaptureRequest:
     def _write(self) -> None:
         self._seq = (self._seq + 1) & 0xFFFFFFFF
         active, fps, width, *region = self._what
+        if self.held:
+            active = 0
         data = struct.pack(FORMAT, MAGIC, self._seq, time.monotonic_ns() // 1_000_000, active, fps, width,
                            self.generation, *region, self._seq)
         try:

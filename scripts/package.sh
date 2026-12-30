@@ -13,13 +13,13 @@ case "$(uname -s)-$(uname -m)" in
   *) echo "package on Linux, arm64 or x86_64 (this is $(uname -s) $(uname -m))" >&2; exit 1 ;;
 esac
 
-rm -rf build/libvrcap.so build/sfenc build/sfpose
-make layer sfenc sfpose
+rm -rf build/libvrcap.so build/sfenc build/sfpose build/sfcode
+make layer sfenc sfpose sfcode
 NAME="stream-frame-$VERSION-linux-$ARCH"
 OUT="dist/$NAME"
 rm -rf "$OUT" "$OUT.tar.gz" "$OUT.tar.gz.sha256"
 mkdir -p "$OUT/build" "$OUT/layer" "$OUT/scripts" "$OUT/server/web"
-install -m 755 build/libvrcap.so build/sfenc build/sfpose "$OUT/build/"
+install -m 755 build/libvrcap.so build/sfenc build/sfpose build/sfcode "$OUT/build/"
 install -m 644 layer/vrcap_layer.json "$OUT/layer/"
 install -m 755 scripts/{install,capture-off,smoke-test,hotspot-share,deck-player,deck-stream}.sh "$OUT/scripts/"
 install -m 644 server/*.py "$OUT/server/"

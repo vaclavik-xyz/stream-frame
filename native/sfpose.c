@@ -14,10 +14,8 @@
 // Frame they are turned by some 11 degrees and point 5 degrees down and outwards, and OpenVR does not say
 // so: GetProjectionRaw describes a straight box around it all and GetEyeToHeadTransform no rotation.
 #define _GNU_SOURCE
-#include <dlfcn.h>
 #include <fcntl.h>
 #include <math.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,35 +25,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "openvr_min.h"
 #include "sfpose.h"
-
-// The part of openvr_capi.h this program needs. Function tables only ever change together with their
-// version string, so asking for exactly this one is safe on every SteamVR that has it.
-#define IVRSYSTEM "FnTable:IVRSystem_026"
-#define MAX_DEVICES 64
-enum { APP_BACKGROUND = 3, UNIVERSE_STANDING = 1, EVENT_QUIT = 700 };
-typedef struct { float m[3][4]; } Mat34;
-typedef struct { Mat34 pose; float vel[3], ang[3]; int result; uint8_t valid, connected, pad[2]; } Pose;
-typedef struct { float r[2], g[2], b[2]; } Distort;
-typedef struct { uint32_t type, device; float age; uint32_t data[21]; } Event;
-typedef struct {
-    void (*GetRecommendedRenderTargetSize)(uint32_t *, uint32_t *);
-    void *GetProjectionMatrix;
-    void (*GetProjectionRaw)(int, float *, float *, float *, float *);
-    uint8_t (*ComputeDistortion)(int, float, float, Distort *);
-    void *ComputeDistortionSet, *GetEyeToHeadTransform, *GetTimeSinceLastVsync, *GetD3D9AdapterIndex,
-         *GetDXGIOutputInfo, *GetOutputDevice, *IsDisplayOnDesktop, *SetDisplayVisibility;
-    void (*GetDeviceToAbsoluteTrackingPose)(int, float, Pose *, uint32_t);
-    void *GetSeatedZeroPose, *GetRawZeroPose, *GetSortedTrackedDeviceIndicesOfClass;
-    int (*GetTrackedDeviceActivityLevel)(uint32_t);
-    void *unused18to30[13];
-    uint8_t (*PollNextEvent)(Event *, uint32_t);
-    void *unused32to47[16];
-    void (*AcknowledgeQuit_Exiting)(void);
-} System;
-
-static volatile sig_atomic_t g_stop;
-static void on_signal(int s) { (void)s; g_stop = 1; }
 
 static uint64_t now_ns(void) {
     struct timespec t;
@@ -136,25 +107,10 @@ int main(int argc, char **argv) {
     // that moment, as the compositor does, and stamp the answer with it: the encoder then only looks it up.
     double ahead = argc > 2 ? fmin(.05, fmax(0, atof(argv[2]) / 1e3)) : 0;
     if (argc != 3 + 2 * 13) { fprintf(stderr, "usage: sfpose FILE AHEAD_MS, then for each eye LEFT RIGHT TOP BOTTOM and nine numbers of its rotation\n"); return 2; }
-    const char *libs[] = {getenv("STREAMFRAME_OPENVR"), "/opt/steamvr/bin/linuxarm64/libopenvr_api.so", "libopenvr_api.so"};
-    void *lib = NULL;
-    for (int i = 0; i < 3 && !lib; ++i) if (libs[i] && *libs[i]) lib = dlopen(libs[i], RTLD_NOW | RTLD_LOCAL);
-    if (!lib) { fprintf(stderr, "sfpose: no OpenVR library here\n"); return 3; }
-    intptr_t (*init)(int *, int) = (intptr_t (*)(int *, int))dlsym(lib, "VR_InitInternal");
-    void (*done)(void) = (void (*)(void))dlsym(lib, "VR_ShutdownInternal");
-    intptr_t (*get)(const char *, int *) = (intptr_t (*)(const char *, int *))dlsym(lib, "VR_GetGenericInterface");
-    if (!init || !done || !get) { fprintf(stderr, "sfpose: not an OpenVR library\n"); return 3; }
-
-    struct sigaction sa = {.sa_handler = on_signal};
-    sigaction(SIGTERM, &sa, NULL);
-    sigaction(SIGINT, &sa, NULL);
-    signal(SIGPIPE, SIG_IGN);
-
-    int err = 0;
-    init(&err, APP_BACKGROUND);                                        // fails, and starts nothing, when SteamVR is not up
-    if (err) { fprintf(stderr, "sfpose: SteamVR did not answer (%d)\n", err); return 4; }
-    g_sys = (const System *)get(IVRSYSTEM, &err);
-    if (err || !g_sys) { fprintf(stderr, "sfpose: this SteamVR has no %s\n", IVRSYSTEM); done(); return 5; }
+    const int rc0 = vr_open(APP_BACKGROUND, "sfpose");
+    if (rc0) return rc0;
+    g_sys = vr_table(IVRSYSTEM);
+    if (!g_sys) { fprintf(stderr, "sfpose: this SteamVR has no %s\n", IVRSYSTEM); vr_close(); return 5; }
 
     char tmp[256];
     snprintf(tmp, sizeof tmp, "%s.new", path);
@@ -163,7 +119,7 @@ int main(int argc, char **argv) {
     PoseFile *f = MAP_FAILED;
     if (fd >= 0 && !ftruncate(fd, sizeof *f)) f = mmap(NULL, sizeof *f, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (fd >= 0) close(fd);
-    if (f == MAP_FAILED) { perror("sfpose: cannot write the pose file"); done(); return 6; }
+    if (f == MAP_FAILED) { perror("sfpose: cannot write the pose file"); vr_close(); return 6; }
     for (int eye = 0; eye < 2; ++eye) {
         char **a = argv + 3 + eye * 13;
         for (int i = 0; i < 4; ++i) f->raw[eye][i] = strtof(a[i], NULL);
@@ -171,10 +127,10 @@ int main(int argc, char **argv) {
         ask_lens(eye, f->raw[eye]);
         invert_lens(&f->lens[eye]);
     }
-    if (g_stop) { unlink(tmp); done(); return 0; }
+    if (g_stop) { unlink(tmp); vr_close(); return 0; }
     f->size = sizeof *f;
     __atomic_store_n(&f->magic, POSE_MAGIC, __ATOMIC_RELEASE);
-    if (rename(tmp, path)) { perror("sfpose: rename"); unlink(tmp); done(); return 6; }
+    if (rename(tmp, path)) { perror("sfpose: rename"); unlink(tmp); vr_close(); return 6; }
 
     int rc = 0;
     uint64_t n = 0, next = now_ns(), looked = 0;
@@ -195,9 +151,7 @@ int main(int argc, char **argv) {
             looked = t;
             f->activity = g_sys->GetTrackedDeviceActivityLevel(0);
             f->beat_ns = t;
-            // SteamVR shutting down asks its clients first; one that stays would hold it up
-            Event e;
-            while (g_sys->PollNextEvent(&e, sizeof e)) if (e.type == EVENT_QUIT) { g_sys->AcknowledgeQuit_Exiting(); g_stop = 1; rc = 7; }
+            if (vr_quitting(g_sys)) { g_stop = 1; rc = 7; }
         }
         next += 2000000;                                               // 500 Hz, about what the tracking delivers
         if (next < t) next = t;
@@ -206,6 +160,6 @@ int main(int argc, char **argv) {
     }
     unlink(path);
     munmap(f, sizeof *f);
-    done();
+    vr_close();
     return rc;
 }

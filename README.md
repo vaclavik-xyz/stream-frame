@@ -57,6 +57,8 @@ The numbers come from `scripts/latency_bench.py`, which reads a clock out of the
   the lens as it was measured at the factory, so straight things are straight. One setting turns it off.
 - **Your voice, when you want it.** A switch in the settings adds the headset's microphone to the sound. It is
   off by default and goes off by itself when nobody watches.
+- **Watching is open, control is not.** Settings, the microphone and recordings take a device that was paired
+  once, with a code that appears inside the headset.
 - **Self-healing on both ends.** The page reconnects by itself and returns from HLS to live video when it
   can; the daemon re-opens the capture ring when the compositor restarts, reconnects to MediaMTX, and
   keeps viewers connected while an encoder is replaced (a 0.3 s freeze).
@@ -173,6 +175,7 @@ curl -s http://<host>:8101/status | python3 -m json.tool
 ```
 --layout mono-flat|mono-round|stereo|mono-flat-right   what to send to the TV (default mono-flat)
 --steady strong|soft|off   --no-level   --fov 60|70|80  the calm picture of the flat view (Steam Frame)
+--control paired|open                          who may change things: paired devices, or everybody
 --vf "<ffmpeg filter>"                                bypass the presets entirely
 --bitrate 4M          --fps 60          --preset ultrafast
 --hls-time 1          --hls-window 16   --idle 30    --encoder auto|x264
