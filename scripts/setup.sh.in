@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Installs Stream Frame @VERSION@: downloads the package for this machine, checks it, and opens the installer.
+# Made by scripts/make-setup.sh for the release; stream-frame-install.desktop fetches and runs it.
+set -euo pipefail
+
+VERSION="@VERSION@"
+FROM="${STREAMFRAME_FROM:-https://github.com/vaclavik-xyz/stream-frame/releases/download/v$VERSION}"
+
+fail() {
+  if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] && command -v kdialog >/dev/null; then kdialog --title "Stream Frame" --error "$1"
+  elif [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] && command -v zenity >/dev/null; then zenity --error --no-markup --title "Stream Frame" --text "$1"
+  else echo "$1" >&2; fi
+  exit 1
+}
+
+# everything is inside a function, so a download that breaks off half way runs nothing
+main() {
+  local arch sum name
+  case "$(uname -s)-$(uname -m)" in
+    Linux-aarch64) arch=arm64; sum=@SHA_ARM64@ ;;
+    Linux-x86_64)  arch=amd64; sum=@SHA_AMD64@ ;;
+    *) fail "Stream Frame runs on a Steam Frame, or on a Linux PC with SteamVR. This is $(uname -s) $(uname -m)." ;;
+  esac
+  name="stream-frame-$VERSION-linux-$arch"
+  tmp="$(mktemp -d)"                 # not local: the trap runs after this function is over
+  trap 'rm -rf "$tmp"' EXIT
+  curl -fsSL --retry 2 "$FROM/$name.tar.gz" -o "$tmp/package.tar.gz" ||
+    fail "The download did not work. Is the headset connected to the internet?"
+  echo "$sum  $tmp/package.tar.gz" | sha256sum -c --status - ||
+    fail "The download is not the file it should be, so nothing was installed. Please try again."
+  tar xzf "$tmp/package.tar.gz" -C "$tmp"
+  python3 "$tmp/$name/scripts/app.py" --setup
+}
+main

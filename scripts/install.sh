@@ -56,13 +56,6 @@ for bin in $NEED; do
 done
 [[ $missing -eq 0 ]] || { echo "install the packages above and re-run" >&2; exit 1; }
 
-for old in vrcap vrcap2 vrcap3; do
-  if [[ -f "${HOME}/.local/share/vulkan/implicit_layer.d/$old.json" ]]; then
-    echo "  ! an older registration exists ($old.json) — it writes to the same shm and would fight this one."
-    echo "    disable it first: mv ~/.local/share/vulkan/implicit_layer.d/$old.json{,.disabled}"
-  fi
-done
-
 if [[ -f "$REPO/PREBUILT" ]]; then
   say "using the binaries of this package ($(sed -n 's/^version=//p' "$REPO/PREBUILT"))"
 else
@@ -76,7 +69,10 @@ fi
 
 say "installing to $PREFIX"
 run install -d "$PREFIX/bin" "$PREFIX/layer" "$PREFIX/config" "$PREFIX/server/web"
-run install -m 755 "$REPO/build/libvrcap.so"      "$PREFIX/layer/libvrcap.so"
+# The same layer again stays the same file: a compositor that has it loaded can then be seen to have the right one
+# (scripts/app.py), and nobody is asked to restart SteamVR for nothing
+cmp -s "$REPO/build/libvrcap.so" "$PREFIX/layer/libvrcap.so" ||
+  run install -m 755 "$REPO/build/libvrcap.so"    "$PREFIX/layer/libvrcap.so"
 for tool in sfenc sfpose sfcode; do
   if [[ $DRY -eq 1 || -f "$REPO/build/$tool" ]]; then
     run install -m 755 "$REPO/build/$tool"        "$PREFIX/bin/$tool"
@@ -104,10 +100,37 @@ done
 run install -m 644 "$REPO/config/mediamtx.yml"    "$PREFIX/config/mediamtx.yml"
 run install -d "$PREFIX/scripts"
 run install -m 755 "$REPO/scripts/smoke-test.sh"  "$PREFIX/scripts/smoke-test.sh"
+run install -m 755 "$REPO/scripts/app.py"         "$PREFIX/scripts/app.py"
+run install -m 644 "$REPO/scripts/qrpng.py"       "$PREFIX/scripts/qrpng.py"
+run install -m 644 "$REPO/scripts/window.py"      "$PREFIX/scripts/window.py"
+run install -d "$PREFIX/scripts/ui"
+run install -m 644 "$REPO/scripts/ui/Main.qml"    "$PREFIX/scripts/ui/Main.qml"
+run install -m 755 "$REPO/scripts/uninstall.sh"   "$PREFIX/scripts/uninstall.sh"
+if [[ $DRY -eq 0 ]]; then
+  # what uninstall.sh may take away again: people keep their own things in this folder too
+  { printf '%s\n' bin/{sfenc,sfpose,sfcode,mediamtx} layer/libvrcap.so config/mediamtx.yml \
+      scripts/{smoke-test.sh,app.py,window.py,ui/Main.qml,qrpng.py,uninstall.sh}
+    (cd "$REPO" && printf '%s\n' server/*.py server/web/*); } > "$PREFIX/installed-files"
+fi
+
+say "adding the icon to the menu"
+APPS="${HOME}/.local/share/applications"
+run install -d "$APPS"
+if [[ $DRY -eq 1 ]]; then echo "  + write $APPS/stream-frame.desktop"
+else sed "s|@PREFIX@|$(esc "$PREFIX")|g" "$REPO/config/stream-frame.desktop" > "$APPS/stream-frame.desktop"; fi
 
 say "registering the layer with the Vulkan loader"
 MANIFEST_DIR="${HOME}/.local/share/vulkan/implicit_layer.d"
 run install -d "$MANIFEST_DIR"
+# A registration from before the first release has another name for the same thing. With both, SteamVR's compositor
+# loads the layer twice, and the two write into one memory. Nobody reads a warning about that, so put it aside.
+for old in "$MANIFEST_DIR"/*.json; do
+  [[ "$old" != "$MANIFEST_DIR/streamframe.json" ]] && grep -qs 'libvrcap[0-9]*\.so' "$old" || continue
+  aside="$old.replaced"
+  [[ -e "$aside" ]] && aside="$old.replaced-$(date +%s)"
+  echo "  an older registration of the layer goes aside: $aside"
+  run mv "$old" "$aside"
+done
 if [[ $DRY -eq 1 ]]; then
   echo "  + sed library_path -> $PREFIX/layer/libvrcap.so into $MANIFEST_DIR/streamframe.json"
 else
@@ -175,8 +198,12 @@ UNITS="${HOME}/.config/systemd/user"
 run install -d "$UNITS"
 if [[ $DRY -eq 0 ]]; then
   [[ -n "$PYTHON_BIN" ]] || { echo "python3 disappeared" >&2; exit 1; }
-  sed -e "s|@PYTHON@|$(esc "$PYTHON_BIN")|" -e "s|%h/stream-frame|$(esc "$PREFIX")|g" \
-      "$REPO/systemd/streamframe.service" > "$UNITS/streamframe.service"
+  NEW_UNIT="$(sed -e "s|@PYTHON@|$(esc "$PYTHON_BIN")|" -e "s|%h/stream-frame|$(esc "$PREFIX")|g" "$REPO/systemd/streamframe.service")"
+  if [[ -f "$UNITS/streamframe.service" && "$(cat "$UNITS/streamframe.service")" != "$NEW_UNIT" ]]; then
+    cp "$UNITS/streamframe.service" "$UNITS/streamframe.service.before-update"
+    echo "  the service file changes; the one before is $UNITS/streamframe.service.before-update"
+  fi
+  printf '%s\n' "$NEW_UNIT" > "$UNITS/streamframe.service"
   sed -e "s|%h/stream-frame|$(esc "$PREFIX")|g" \
       "$REPO/systemd/mediamtx.service" > "$UNITS/mediamtx.service"
   # the port is an override, so the unit copy stays readable and re-installs cleanly

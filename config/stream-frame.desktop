@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Stream Frame
+Comment=Is it running, who watches, turn it off
+Icon=@PREFIX@/server/web/icon.svg
+Terminal=false
+Categories=Network;
+Exec=python3 "@PREFIX@/scripts/app.py"

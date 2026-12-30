@@ -16,7 +16,7 @@ import pytest
 PACKAGE = os.environ.get("PACKAGE", "")
 pytestmark = pytest.mark.skipif(not PACKAGE, reason="set PACKAGE to an archive from scripts/package.sh")
 TOOLS = ("bash sh env python3 install sed grep head cut mkdir mktemp rm cat uname id dirname awk hostname chmod "
-         "readlink basename tr sha256sum tar gzip cp").split()
+         "readlink basename tr sha256sum tar gzip cp rmdir ls cmp mv date").split()
 
 
 @pytest.fixture()
@@ -70,8 +70,85 @@ def test_installing_again_is_an_update(machine):
     install, home, _, _ = machine
     assert install().returncode == 0
     (home / "stream-frame" / "server" / "streamframe.py").write_text("old")
+    layer = home / "stream-frame" / "layer" / "libvrcap.so"
+    before = layer.stat().st_ino
     assert install().returncode == 0
+    assert layer.stat().st_ino == before                  # the very file SteamVR has loaded, so no restart for nothing
+    layer.write_bytes(b"older")
+    assert install().returncode == 0 and layer.read_bytes() != b"older"
     assert len((home / "stream-frame" / "server" / "streamframe.py").read_text()) > 1000
+
+
+def uninstall(machine_, *args):
+    install, home, _, calls = machine_
+    return subprocess.run(["bash", str(home / "stream-frame" / "scripts" / "uninstall.sh"), *args],
+                          env={"PATH": str(calls.parent / "bin"), "HOME": str(home)}, capture_output=True, text=True)
+
+
+def test_the_icon_and_its_program_are_there(machine):
+    install, home, _, _ = machine
+    assert install().returncode == 0
+    icon = (home / ".local/share/applications/stream-frame.desktop").read_text()
+    program = re.search(r'Exec=python3 "([^"]+)"', icon).group(1)
+    assert "@PREFIX@" not in icon and os.path.exists(re.search(r"Icon=(.+)", icon).group(1))
+    listed = (home / "stream-frame" / "installed-files").read_text().split()
+    there = {str(p.relative_to(home / "stream-frame")) for p in (home / "stream-frame").rglob("*") if p.is_file()}
+    assert there - set(listed) == {"installed-files"}, "uninstall.sh would leave these behind"
+    done = subprocess.run(["python3", program, "--help"], capture_output=True, text=True)
+    assert done.returncode == 2 and "app.py --setup" in done.stdout
+
+
+def test_removing_leaves_nothing_of_ours_and_everything_else(machine):
+    install, home, _, calls = machine
+    settings = home / ".config" / "streamframe" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text("{}")
+    assert install().returncode == 0
+    own = home / "stream-frame" / "server" / "my-notes.txt"
+    own.write_text("mine")
+    for program in ("scripts/app.py", "server/streamframe.py"):                  # python leaves its own files behind
+        subprocess.run(["python3", str(home / "stream-frame" / program), "--help"], capture_output=True)
+    done = uninstall(machine)
+    assert done.returncode == 0, done.stdout + done.stderr
+    left = sorted(str(p.relative_to(home)) for p in home.rglob("*") if p.is_file())
+    assert left == [".config/streamframe/settings.json", "stream-frame/server/my-notes.txt"]
+    assert "disable --now streamframe.service" in calls.read_text()
+    own.unlink()
+    assert install().returncode == 0 and uninstall(machine, "--settings").returncode == 0
+    assert not (home / "stream-frame").exists() and not settings.exists()
+
+
+def test_the_layer_is_registered_only_once(machine):
+    """Two registrations load it twice into SteamVR's compositor, and both write into the same memory."""
+    install, home, _, _ = machine
+    folder = home / ".local/share/vulkan/implicit_layer.d"
+    folder.mkdir(parents=True)
+    old = json.dumps({"layer": {"name": "VK_LAYER_older", "library_path": str(home / "stream-frame/layer/libvrcap.so")}})
+    (folder / "vrcap.json").write_text(old)
+    (folder / "vrcap.json.replaced").write_text("an even older one")
+    (folder / "steamoverlay_x86_64.json").write_text('{"layer": {"library_path": "steamoverlayvulkanlayer.so"}}')
+    for _ in range(2):
+        assert install().returncode == 0
+        assert sorted(p.name for p in folder.glob("*.json")) == ["steamoverlay_x86_64.json", "streamframe.json"]
+    assert (folder / "vrcap.json.replaced").read_text() == "an even older one"
+    assert [p.read_text() for p in folder.glob("vrcap.json.replaced-*")] == [old]
+
+
+def test_only_an_installation_can_be_removed(machine):
+    install, home, root, _ = machine
+    done = subprocess.run(["bash", str(root / "scripts" / "uninstall.sh")], capture_output=True, text=True, env={**os.environ, "HOME": str(home)})
+    assert done.returncode == 1 and (root / "server" / "streamframe.py").exists()
+
+
+def test_a_service_file_somebody_changed_is_kept_aside(machine):
+    install, home, _, _ = machine
+    unit = home / ".config/systemd/user/streamframe.service"
+    assert install().returncode == 0
+    before = unit.read_text()
+    assert install().returncode == 0 and not unit.with_name("streamframe.service.before-update").exists()
+    unit.write_text(before.replace("--audio auto", "--audio auto --fps 72"))
+    assert install().returncode == 0
+    assert "--fps 72" in unit.with_name("streamframe.service.before-update").read_text() and unit.read_text() == before
 
 
 def test_a_package_for_another_processor_is_refused(machine):

@@ -8,6 +8,21 @@ Tested on a Steam Frame (SteamOS, ARM64) and on x86_64 Linux with SteamVR. Requi
 - SteamVR/SteamVR-compatible compositor **started by systemd** (`steamvr.service`), so the layer can be
   enabled through a drop-in
 
+## With a double click
+
+1. Open the desktop of the headset, and in its browser the
+   [newest release](https://github.com/vaclavik-xyz/stream-frame/releases/latest).
+2. Download `stream-frame-install.desktop`. Some browsers call it dangerous, because it starts a program: keep it.
+   If the name ends in `.download`, remove that ending.
+3. Double-click it in the folder of the downloads, then "Execute" and "Continue".
+
+It downloads the package for the machine, checks it, installs it, and shows the address and a code for a phone. At
+the end it asks before it restarts SteamVR. Running it again later installs the newest version.
+
+"Stream Frame" in the menu of the desktop tells whether it runs and who watches, turns it off and on, shows the
+address again and removes it. (`scripts/window.py` and `scripts/ui/Main.qml`, drawn by the `qml6` of Plasma. A
+desktop without it gets the same questions as plain kdialog or zenity windows, `scripts/app.py`.)
+
 ## One shot
 
 Download the archive for your machine from the
@@ -89,14 +104,14 @@ under a name of your own, e.g. behind a reverse proxy), `--webrtc-url` (MediaMTX
 
 ## Uninstall
 
+Open "Stream Frame" in the menu of the desktop and choose "Remove Stream Frame", or:
+
 ```bash
-systemctl --user disable --now streamframe.service mediamtx.service
-rm ~/.config/systemd/user/{streamframe,mediamtx}.service
-rm ~/.config/systemd/user/steamvr.service.d/50-streamframe.conf ~/.config/systemd/user/steamvr.service.d/99-streamframe-off.conf
-rm ~/.local/share/vulkan/implicit_layer.d/streamframe.json
-rm -rf ~/stream-frame
-systemctl --user daemon-reload
+~/stream-frame/scripts/uninstall.sh              # --settings: the settings and paired devices as well
 ```
+
+Recordings stay, and so does everything in `~/stream-frame` that the installer did not put there. SteamVR lets go
+of the layer when it starts the next time.
 
 ## Exposure and security
 

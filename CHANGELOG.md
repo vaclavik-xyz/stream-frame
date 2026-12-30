@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
+### Added
+- **Installing with a double click.** `stream-frame-install.desktop` downloads the right package, checks and installs
+  it, and shows the address and a code for the phone, in a window of its own. No terminal needed.
+- **An icon in the menu**, "Stream Frame": is it running, who watches, turn it off or on, show the address, remove it.
+- `scripts/uninstall.sh` takes away exactly what the installer brought.
+
+### Changed
+- An update that replaces a service file somebody had changed keeps the old one as `streamframe.service.before-update`.
+
+### Fixed
+- A registration of the capture layer from before 0.1.0 stayed next to the new one, and SteamVR loaded the layer
+  twice. The installer puts it aside.
+
 ## [0.2.0] - 2026-12-30
 
 Updating from 0.1.0:
@@ -173,5 +188,6 @@ sound on another screen, over the network, with no capture card.
   the Vulkan loader; troubleshooting now explains how to spot it in
   `/proc/<pid>/maps`.
 
+[0.3.0]: https://github.com/vaclavik-xyz/stream-frame/releases/tag/v0.3.0
 [0.2.0]: https://github.com/vaclavik-xyz/stream-frame/releases/tag/v0.2.0
 [0.1.0]: https://github.com/vaclavik-xyz/stream-frame/releases/tag/v0.1.0

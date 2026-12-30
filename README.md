@@ -123,6 +123,12 @@ SteamVR already mirrors (which is what you want on a TV anyway). Test it first w
 
 ## Quick start
 
+With a double click: open the desktop of the headset, download `stream-frame-install.desktop` from the
+[newest release](https://github.com/vaclavik-xyz/stream-frame/releases/latest), double-click it, then "Execute" and
+"Continue". It ends with the address for your TV or phone. [Step by step](docs/install.md#with-a-double-click).
+
+Or in a terminal:
+
 ```bash
 # on the headset: download stream-frame-<version>-linux-arm64.tar.gz from the releases page, then
 tar xzf stream-frame-*-linux-arm64.tar.gz && cd stream-frame-*/
@@ -154,7 +160,7 @@ locally: poking the panel in dev cannot restart the stream someone is watching.
 | `/` | player page: WebRTC on every device, HLS as fallback or with `#hls`, stats with `t`, fullscreen with `f` |
 | `/live.m3u8`, `/liveN.ts` | HLS playlist and segments (segments honour single `Range` requests) |
 | `/status` | JSON: capture fps, encoder state, restarts, bitrate, layout, viewers, gaze rate and age. Wakes nothing; `?watching=1` starts the encoder |
-| `/healthz` | `{"ok":true,"version":"0.2.0"}` while the daemon lives |
+| `/healthz` | `{"ok":true,"version":"0.3.0"}` while the daemon lives |
 | `/wake` | starts the encoder unless the stream rests; unauthenticated so MediaMTX `runOnDemand` can use it |
 | `/gaze` | JSON: latest gaze sample (degrees, lid values, placement in the frame) and reader health |
 | `/gaze.sse` | the same as server-sent events, one event per new estimate — `curl -N …/gaze.sse` |

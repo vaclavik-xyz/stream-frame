@@ -61,7 +61,7 @@ from gaze import EyeSource, GazeRecorder
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-VERSION = "0.2.0"   # keep in step with the top of CHANGELOG.md
+VERSION = "0.3.0"   # keep in step with the top of CHANGELOG.md
 
 # ring buffer written by the Vulkan layer (see docs/architecture.md)
 HDR = 64
