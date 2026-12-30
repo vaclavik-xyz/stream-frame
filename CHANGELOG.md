@@ -10,8 +10,8 @@ All notable changes to this project are documented here. The format follows
 - **A calm picture** (Steam Frame, flat view on the video chip). The view follows the head like a camera on
   a gimbal, keeps the horizon level and corrects the lens with its factory calibration, so straight things
   are straight. `--steady strong|soft|off`, `--level`, `--fov`, or "View" in the settings.
-- **Pairing.** Everybody in the network may watch; changing settings, the microphone, removing devices and
-  seeing recordings take a device that was paired once. Press the button in the settings, read the six digits
+- **Pairing.** Everybody in the network may watch; changing settings, the microphone, recordings and the
+  list of clips (`GET /clips`) take a device that was paired once. Press the button in the settings, read the six digits
   in the headset, type them in. The stream stands still while the code shows, because whatever is visible in
   the headset is in the stream too. The headset itself and whoever has the `--token` need no code;
   `--control open` keeps it as it was.
