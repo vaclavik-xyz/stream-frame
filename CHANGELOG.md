@@ -13,6 +13,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 - Short hiccups of the Wi-Fi were taken for a full connection, and a link that carried 3.3 Mbit/s was held at 1.
+- A weak connection was overrun again every few seconds, a freeze each time. What it carries is remembered now, and
+  going beyond it is tried less and less often.
 - After choosing a lower bitrate on a weak connection the stream stayed at the lowest one for most of a minute.
 
 ## [0.3.0] - 2026-12-30

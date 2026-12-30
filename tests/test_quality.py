@@ -117,17 +117,23 @@ class Link:
     """A connection that carries `capacity`, seen the way the page reports it: once a second, with a round trip
     time that is measured only every third."""
 
-    def __init__(self, capacity, wanted=16_000_000, steps=STEPS, hiccup_every=0):
+    def __init__(self, capacity, wanted=16_000_000, steps=STEPS, hiccup_every=0, dropout_every=0):
+        self.dropout_every, self.trouble = dropout_every, 0
         self.now, self.capacity, self.wanted, self.steps, self.hiccup_every = 100.0, capacity, wanted, steps, hiccup_every
         self.q = quality.Quality(lambda: self.now)
         self.step, self.changes, self.log = steps[0], 0, []
 
     def run(self, seconds):
-        for second in range(int(seconds)):
+        for _ in range(int(seconds)):
+            second = int(self.now) - 100
             self.now += 1
             rate = self.q.bitrate(self.wanted)
+            dropout = self.dropout_every and second % self.dropout_every == self.dropout_every // 2
             hiccup = self.hiccup_every and second % self.hiccup_every < 3
-            if rate > self.capacity * 1.5:
+            self.trouble += rate > self.capacity
+            if dropout:
+                report = {"loss": 0.6, "kbps": min(rate, self.capacity) * 0.4 / 1000}
+            elif rate > self.capacity * 1.5:
                 report = {"loss": 1 - self.capacity / rate, "kbps": self.capacity / 1000}
             elif rate > self.capacity:
                 report = {"queue_ms": 400}
@@ -158,6 +164,32 @@ def test_a_weak_link_gets_a_small_picture_within_seconds_and_keeps_it():
     assert sum(settled) / len(settled) > 2_300_000
 
 
+def test_a_link_is_not_tried_beyond_its_limit_all_the_time():
+    """Two cuts within twelve seconds counted as one trouble, so the wall stayed at the 16 Mbit/s that failed first and
+    a link of 3.3 was overrun every eleven seconds: a freeze each time, for as long as somebody watched."""
+    for capacity in (1_600_000, 3_300_000, 5_000_000, 8_000_000):
+        link = Link(capacity)
+        link.run(60)
+        link.trouble = 0
+        link.run(600)
+        assert link.trouble <= 24, (capacity, link.trouble)
+        settled = [rate for _, rate in link.log[60:]]
+        assert sum(settled) / len(settled) > 0.7 * capacity
+
+
+def test_a_dropout_does_not_cost_the_evening():
+    link = Link(3_300_000, dropout_every=45)
+    link.run(600)
+    settled = [rate for _, rate in link.log[60:]]
+    assert sum(settled) / len(settled) > 2_300_000
+    link = Link(50_000_000, dropout_every=30)
+    link.run(300)
+    assert link.step == (1080, 60) and link.changes <= 2
+    link = Link(50_000_000, hiccup_every=15, dropout_every=20)            # something every eight seconds
+    link.run(900)
+    assert sum(rate for _, rate in link.log) / len(link.log) > quality.CALM
+
+
 def test_hiccups_of_the_wifi_are_not_answered_with_ever_less():
     link = Link(50_000_000, hiccup_every=12)
     link.run(600)
@@ -166,11 +198,19 @@ def test_hiccups_of_the_wifi_are_not_answered_with_ever_less():
 
 def test_a_link_that_is_good_enough_keeps_the_large_picture_through_hiccups():
     """Each cut was given back at 15 % a time, slower than the next hiccup came: 11 Mbit/s ended at 720p30."""
-    for capacity, wanted in ((11_000_000, 10_000_000), (50_000_000, 16_000_000)):
+    for capacity, wanted in ((11_000_000, 10_000_000), (50_000_000, 16_000_000), (50_000_000, 8_000_000),
+                             (50_000_000, 4_000_000)):
         link = Link(capacity, wanted=wanted, hiccup_every=30)
         assert link.run(600) == (1080, 60) and link.changes == 0
         rates = [rate for _, rate in link.log]
         assert sum(rates) / len(rates) > 0.75 * wanted
+
+
+def test_a_queue_that_lasts_makes_the_picture_smaller_soon():
+    link = Link(6_000_000, wanted=8_000_000)
+    link.run(20)
+    link.capacity = 2_600_000                                # no packet lost, everything late
+    assert link.run(12)[0] == 720
 
 
 def test_a_queue_that_stays_does_go_below_what_a_hiccup_may():
@@ -229,3 +269,10 @@ def test_a_busy_processor_gets_a_lighter_picture_and_keeps_it():
         assert b.q.step(4_000_000, steps) == (720, 30)
     b.q.reset()
     assert b.q.step(4_000_000, steps) == (720, 60)
+
+
+def test_every_overload_takes_a_step():
+    b = Bench()
+    for expected in ((1080, 60), (720, 60), (720, 30), (720, 30)):
+        assert b.q.step(16_000_000, STEPS) == expected
+        b.q.too_slow()

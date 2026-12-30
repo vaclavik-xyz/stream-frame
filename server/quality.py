@@ -14,21 +14,24 @@ from __future__ import annotations
 
 import threading
 import time
-from collections import deque
 
 FLOOR = 1_000_000                  # below this 720p stops being a picture
 FORGET_VIEWER = 25.0               # seconds without a report: the viewer left (reconnecting takes a while)
 HOLD = 4.0                         # after a cut, wait for its effect before judging again
-ONE_TROUBLE = 12.0                 # cuts closer together than this belong to one event
 STEP_UP = 5.0                      # seconds of good reports before each raise
-RETRY_WALL = 45.0                  # seconds before going past a level that failed
+# Seconds before going past a level that failed. The first time it may have been a dropout; a link that fails
+# there again and again is that wide, and every try costs the viewer a freeze.
+RETRY_WALL = (15.0, 45.0, 90.0, 180.0, 300.0)
+AGAIN = 120.0                      # trouble this long after such a try still belongs to the same weak link
+PROVEN = 5.0                       # seconds without trouble that prove a bitrate. Too much for a link shows within
+                                   # three; trouble at a proven one is a hiccup until it lasts
 # Wi-Fi stands still for a moment now and then, at any bitrate: half a second on a busy 2.4 GHz channel is
 # nothing special. Such a hiccup looks like a full queue, and answering each one with a cut kept a link that
 # carried 3.3 Mbit/s at the floor. Only trouble that lasts, or packets really lost, goes below this.
 CALM = 2_500_000
-LASTING = 5                        # bad reports among a viewer's last eight. The page's round trip time is
-                                   # measured every 2.5 s only, so one hiccup fills three reports
-RELAPSE = 15.0                     # trouble this soon after a hiccup was forgiven: it was no hiccup
+LASTING = 5                        # bad reports in a row from one viewer, lost packets count twice. The page's
+                                   # round trip time is measured every 2.5 s only, so one hiccup fills three
+RELAPSE = 10.0                     # trouble this soon after a hiccup was forgiven: it was no hiccup
 
 LEAVE, ENTER = 0.05, 0.075         # bits per pixel: below the first a size falls apart, the second is plenty
 HELD = 10.0                        # seconds a higher step has to be affordable before it is taken
@@ -57,12 +60,15 @@ class Quality:
         self._seen: dict[str, tuple[float, bool]] = {}
         self._factor = 1.0          # share of the wanted bitrate the connections take
         self._cpu = 1.0             # share the encoder manages; good connections cannot raise it
+        self._overloads = 0         # how often it could not; each one takes a step off the size as well
         self._low = 0.02            # share that corresponds to FLOOR
         self._wall: tuple[float, float] | None = None      # (factor that failed, when)
+        self._peak = 1.0            # where the first trouble began; far below it the way back is faster
+        self._failures = 0          # times in a row that going past the wall failed
         self._cut_at = self._raised_at = float("-inf")
         self.reason = ""
         self._wanted = 0            # what the shares above are shares of
-        self._recent: dict[str, deque] = {}        # viewer -> how the last reports went, True = bad
+        self._in_a_row: dict[str, int] = {}        # viewer -> bad reports since the last good one
         self._forget_hiccups()
         self._steps: list[tuple[int, int]] = []
         self._start_steps()
@@ -70,6 +76,8 @@ class Quality:
     def _forget_hiccups(self) -> None:
         self._before: float | None = None          # the share before a hiccup, to go back to
         self._forgiven_at = float("-inf")
+        self._proven = 0.0                         # the highest share that went well for a while
+        self._well_since: float | None = None
 
     def _start_steps(self) -> None:
         self._step, self._patience = 0, PATIENCE
@@ -80,8 +88,9 @@ class Quality:
         with self._lock:
             self._seen.clear()
             self._factor, self._cpu, self._wall, self.reason = 1.0, 1.0, None, ""
+            self._overloads = 0
             self._cut_at = self._raised_at = float("-inf")
-            self._recent.clear()
+            self._in_a_row.clear()
             self._forget_hiccups()
             self._start_steps()
 
@@ -109,33 +118,60 @@ class Quality:
                 return                               # nobody has that many screens
             self._seen[viewer] = (now, bad)
             self._seen = {k: v for k, v in self._seen.items() if now - v[0] < FORGET_VIEWER}
-            self._recent = {k: v for k, v in self._recent.items() if k in self._seen}
-            recent = self._recent.setdefault(viewer, deque(maxlen=8))
-            recent.append(bad)
+            self._in_a_row = {k: v for k, v in self._in_a_row.items() if k in self._seen}
+            lossy = self._number(report, "loss") > 0.1
+            row = self._in_a_row[viewer] = self._in_a_row.get(viewer, 0) + (2 if lossy else 1) if bad else 0
             if bad:
-                lasting = self._number(report, "loss") > 0.1 or sum(recent) >= LASTING \
-                    or now - self._forgiven_at < RELAPSE
-                self._cut(now, "weak connection", share, lasting)
-            elif self._factor < 1.0 and not any(b for _, b in self._seen.values()):
-                self._raise(now)
+                self._well_since = None
+                # too much for the connection, or did the connection only stumble?
+                known = self._wall is not None and self._failures > 0      # where the limit is
+                beyond = self._factor >= 0.95 * self._wall[0] if known else self._factor > self._proven * 1.02
+                for_long = row >= LASTING
+                if not beyond and row < 4:
+                    share = 0.67                     # one bad second says little about the width of a link
+                lasting = for_long or (beyond and (known or lossy or now - self._forgiven_at < RELAPSE))
+                carried = max(arrived / sending * self._factor, 0.0 if for_long else 1.1 * self._proven) \
+                    if share < 0.67 else None
+                self._cut(now, "weak connection", share if lasting else 0.67, lasting, carried)
+            elif not any(b for _, b in self._seen.values()):
+                if self._well_since is None:
+                    self._well_since = now
+                elif now - max(self._well_since, self._raised_at) >= PROVEN:
+                    self._proven = max(self._proven, self._factor)
+                    if self._wall and self._proven > 1.1 * self._wall[0]:
+                        self._failures = 0           # it does carry more; the wall was a bad moment
+                if self._factor < 1.0:
+                    self._raise(now)
 
     def too_slow(self) -> None:
         """The encoder itself cannot keep up. Stays until the stream stops: nothing says it got better."""
         with self._lock:
             self._cpu = max(0.45, self._cpu * 0.67)
+            self._overloads += 1
 
-    def _cut(self, now: float, reason: str, share: float, lasting: bool) -> None:
-        if now - self._cut_at < HOLD:
-            return
+    def _cut(self, now: float, reason: str, share: float, lasting: bool, carried: float | None) -> None:
+        if now - self._cut_at < HOLD and not (lasting and self._before is not None):
+            return                                   # unless it was taken for a hiccup and is none
         lowest = self._low if lasting or not self._wanted else max(self._low, min(1.0, CALM / self._wanted))
         factor = max(lowest, self._factor * share)
         if factor >= self._factor:
             return                                   # as low as this kind of trouble goes
         if lasting:
-            # the level that failed is where the trouble began, not where the last of several cuts found us
-            if self._wall is None or now - self._cut_at > ONE_TROUBLE:
-                self._wall = (self._before or self._factor, now)
-            self._before = None
+            # The level that failed is where the trouble began, not where the last of several cuts found us: until
+            # the bitrate went up again it is one and the same trouble.
+            if self._wall is None or self._before is not None or self._raised_at > self._cut_at:
+                level, again = self._before or self._factor, False
+                if self._wall is not None:
+                    again = now - self._wall[1] < RETRY_WALL[self._failures] + AGAIN
+                self._failures = min(self._failures + 1, len(RETRY_WALL) - 1) if again else 0
+                if not again:
+                    self._peak = level
+                if carried is not None:              # what came through says how wide the link is
+                    level = max(factor * 1.2, min(level, carried))
+                if again:
+                    self._peak = level
+                self._wall = (level, now)
+            self._before, self._proven = None, min(self._proven, factor)
         elif self._before is None:
             self._before = self._factor
         self._factor, self._cut_at, self._raised_at, self.reason = factor, now, now, reason
@@ -147,9 +183,10 @@ class Quality:
             target, self._before, self._forgiven_at = max(self._factor, 0.95 * self._before), None, now
             self._factor, self._raised_at = target, now
             return
-        far_below = self._wall is not None and self._factor < 0.4 * self._wall[0]
+        far_below = self._wall is not None and self._factor < 0.4 * self._peak \
+            and not 0.7 < self._factor / self._wall[0] < 1.2           # gently where it failed
         target = min(1.0, self._factor * (1.35 if far_below else 1.15))
-        if self._wall and target >= self._wall[0] * 0.95 and now - self._wall[1] < RETRY_WALL:
+        if self._wall and target >= self._wall[0] * 0.95 and now - self._wall[1] < RETRY_WALL[self._failures]:
             return
         self._factor, self._raised_at = target, now
         if target >= 1.0:
@@ -165,11 +202,13 @@ class Quality:
                 self._factor = max(self._low, min(1.0, self._factor * rescale))
                 self._wall = self._wall and (self._wall[0] * rescale, self._wall[1])
                 self._before = self._before and min(1.0, self._before * rescale)
+                self._peak *= rescale
+                self._proven = min(1.0, self._proven * rescale)
             self._wanted = wanted
             if self._factor < 1.0 and self._seen and all(now - t > FORGET_VIEWER for t, _ in self._seen.values()):
                 # the viewer who needed this is gone; the next one starts fresh
                 self._seen.clear()
-                self._recent.clear()
+                self._in_a_row.clear()
                 self._forget_hiccups()
                 self._factor, self._wall, self.reason = 1.0, None, ""
             share = min(self._factor, self._cpu)
@@ -181,20 +220,24 @@ class Quality:
         with self._lock:
             now = self._clock()
             # somebody who wants 1080 lines from 4 Mbit/s gets them, as long as the connection takes the 4
-            leave = [min(LEAVE * pixel_rate(s), 0.7 * wanted) for s in steps]
+            leave = [min(LEAVE * pixel_rate(s), 0.6 * wanted) for s in steps]
             enter = [min(ENTER * pixel_rate(s), wanted) for s in steps]
             fits = next((i for i, least in enumerate(leave) if rate >= least), len(steps) - 1)
+            best = min(self._overloads, len(steps) - 1)
+            fits = max(fits, best)
             if steps != self._steps:
                 self._steps = list(steps)
                 self._start_steps()
                 self._step = fits
+            elif fits > self._step >= best and self._before is not None:
+                pass                                 # perhaps only a hiccup: the bitrate is back in a moment
             elif fits > self._step:
                 if now - self._up_at < FAILED_WITHIN:
                     self._patience = min(PATIENCE_MAX, self._patience * 2)
                 self._step, self._stepped_at, self._affordable = fits, now, None
-            elif self._step == 0 or rate < enter[self._step - 1]:
+            elif self._step == best or rate < enter[self._step - 1]:
                 self._affordable = None
-                if self._step == 0 and now - self._up_at > PATIENCE_MAX:
+                if self._step == best and now - self._up_at > PATIENCE_MAX:
                     self._patience = PATIENCE
             else:
                 if self._affordable is None:

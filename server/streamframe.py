@@ -1114,6 +1114,7 @@ class Encoder:
             with self._lock:
                 self._proc = self._mux = None
                 self._over.set()
+            self._up_since = 0.0                      # the gap until the next one is ours, not the connection's
             self._close_log(fferr)
 
     @staticmethod

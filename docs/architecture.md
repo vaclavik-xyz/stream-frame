@@ -139,8 +139,9 @@ Everything runs at `nice 10`, so a game wins every race for the CPU.
 **Bitrate.** `server/quality.py` decides how much of the wanted bitrate is used. Players report losses,
 freezes and queueing every second; the weakest live viewer decides, because there is one encode for
 everybody. A bad report cuts to a little under what got through, good ones raise it again, and a level that
-failed is left alone for a while. A Wi-Fi hiccup is not a full link: trouble that passes by itself gives the
-bitrate back at once and never pushes it below 2.5 Mbit/s; only lost packets or trouble that lasts do. The video chip takes the new value while running (`bitrate <n>` on
+failed is left alone for a while, longer each time it fails again (15 s to 5 min). A Wi-Fi hiccup is not a full
+link: trouble at a bitrate that went well before, and that passes by itself, gives the bitrate back at once and never
+pushes it below 2.5 Mbit/s. `tests/test_quality.py` has a simulated link to try changes of these rules on. The video chip takes the new value while running (`bitrate <n>` on
 sfenc's stdin); x264 has to restart, a 0.3 s freeze, so it follows only real changes. When x264 itself
 cannot keep up, the cut stays until the stream stops.
 
