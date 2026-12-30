@@ -844,6 +844,7 @@ int main(int argc, char **argv) {
         double t = now_mono();
         if (t - t_ring > 1) {
             t_ring = t;
+            alarm(5);                                                       // a loop that hangs ends here; the daemon starts us again
             struct stat st;
             if (lens.on && !stat(pose, &st) && st.st_ino != lens.map.inode) pose_open(&lens.map, pose);   // a new sfpose
             if (stat(ring.path, &st) || st.st_ino != ring.inode) {          // the compositor restarted
@@ -943,6 +944,7 @@ int main(int argc, char **argv) {
             t_stat = t; window = 0; sum_encode = sum_convert = 0;
         }
     }
+    alarm(0);
     int ty = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
     xioctl(codec.fd, VIDIOC_STREAMOFF, &ty);
     ty = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;

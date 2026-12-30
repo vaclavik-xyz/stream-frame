@@ -2,6 +2,7 @@
    make steady-test && build/test_steady */
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 
 #include "steady.h"
 
@@ -101,6 +102,27 @@ int main(void) {
     printf("in a turn of 60 deg/s: %.1f px, %.1f deg behind\n", calm, lag / DEG);
     OK(lag <= LIMIT + 1e-6 && calm < raw / 2, "a turn is not followed well");
     spread(.35, 25 * DEG, 200 * DEG, &lag);                          /* wild: no corner may leave the lens (checked inside) */
+
+    /* picked up, put down, tracking lost and found: the pose jumps anywhere, even to nonsense. The view has to
+       be back on the head within a second, and working it out must not take longer than usual. It once blew up
+       here and spun for over a minute, with no picture for anybody */
+    Steady j = steady_new(flat, .35, 1);
+    const clock_t began = clock();
+    uint32_t seed = 1;
+    for (int i = 0; i < 40000; ++i) {
+        static double at[3];
+        if (i % 97 == 0) for (int k = 0; k < 3; ++k) { seed = seed * 1664525u + 1013904223u; at[k] = ((seed >> 8) % 6283) / 1000. - M_PI; }
+        quat_of(rot_angles(at[0] + .3 * sin(i * .05), at[1] / 2, at[2]), q);
+        if (i % 1009 == 0) q[0] = q[1] = q[2] = q[3] = NAN;
+        Rot w = steady_view(&j, q, 1 + (uint64_t)i * 12500000ull);
+        if (i % 1009 == 0) continue;
+        double sum = 0;
+        for (int k = 0; k < 9; ++k) sum += w.m[k / 3][k % 3] * w.m[k / 3][k % 3];
+        OK(fabs(sum - 3) < 1e-6, "not a rotation any more at %d", i);
+        OK(fabs(j.yaw.vel) < 100 && fabs(j.pitch.vel) < 100 && fabs(j.roll.vel) < 100, "blown up at %d", i);
+        if (failed > 20) break;
+    }
+    OK(clock() - began < 5 * CLOCKS_PER_SEC, "took %.1f s", (double)(clock() - began) / CLOCKS_PER_SEC);
 
     /* a tilted head, a level horizon; and none when that is off */
     Steady s = steady_new(flat, .35, 1);

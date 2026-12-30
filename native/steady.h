@@ -17,6 +17,7 @@
 #define LIMIT (13 * DEG)              // how far the calm view may leave the head, where the lens shows that much
 #define LIMIT_ROLL (30 * DEG)
 #define DRIFT_HZ .35
+#define JUMP (25 * DEG)               // more than this from one frame to the next is no movement of a head
 #define RIM .91                       // SteamVR draws a disc on the square panel; its radius, for half a panel
 
 // ------------------------------------------------------------------------------- pose file
@@ -42,7 +43,7 @@ static void quat_mix(const float a[4], const float b[4], double k, double out[4]
     for (int i = 0; i < 4; ++i) dot += (double)a[i] * b[i];
     for (int i = 0; i < 4; ++i) { out[i] = a[i] + k * ((dot < 0 ? -b[i] : b[i]) - a[i]); len += out[i] * out[i]; }
     len = sqrt(len);
-    for (int i = 0; i < 4; ++i) out[i] /= len;
+    for (int i = 0; i < 4; ++i) out[i] /= len;                              // NaN if there was nothing: see steady_view
 }
 
 // Orientation at time t. A little past the newest sample the last movement is carried on; 0 = nothing usable.
@@ -154,7 +155,7 @@ static Steady steady_new(Flat flat, double hz, int level) {
     return s;
 }
 
-static double wrap(double a) { while (a > M_PI) a -= 2 * M_PI; while (a < -M_PI) a += 2 * M_PI; return a; }
+static double wrap(double a) { return remainder(a, 2 * M_PI); }      // no loop: it has to end for any number
 
 // A critically damped spring that gets stiffer the further it is behind: a tremble stays inside its soft
 // middle, a real turn of the head pulls it along. It is damped against the drift instead of against
@@ -166,8 +167,10 @@ static void follow(Spring *s, double target, double hz, double ahead, double beh
     s->drift += (speed - s->drift) * (1 - exp(-dt * 2 * M_PI * DRIFT_HZ));
     s->was = target;
     for (int i = 0; i < steps; ++i) {
-        double h = dt / steps, err = wrap(target - s->pos), x = err / (err < 0 ? ahead : behind), w = 2 * M_PI * hz * (1 + 6 * x * x);
-        s->vel += (w * w * err + 2 * w * (s->drift - s->vel)) * h;
+        double h = dt / steps, err = wrap(target - s->pos), x = fmax(-1, fmin(1, err / (err < 0 ? ahead : behind)));
+        // a step this long can only take so much stiffness before the spring swings itself up
+        double w = fmin(.4 / h, 2 * M_PI * hz * (1 + 6 * x * x));
+        s->vel = fmax(-20, fmin(20, s->vel + (w * w * err + 2 * w * (s->drift - s->vel)) * h));
         s->pos = wrap(s->pos + s->vel * h);
     }
     double err = wrap(target - s->pos);
@@ -177,6 +180,7 @@ static void follow(Spring *s, double target, double hz, double ahead, double beh
 
 // Calm view for the head orientation q at time t, as a rotation from the view's axes to the head's.
 static Rot steady_view(Steady *s, const double q[4], uint64_t t) {
+    if (!isfinite(q[0] + q[1] + q[2] + q[3])) { s->started = 0; return rot_angles(0, 0, 0); }
     Rot head = rot_quat(q);
     double yaw, pitch, roll;
     angles_of(rot_mul(head, s->aim), &yaw, &pitch, &roll);
@@ -184,7 +188,9 @@ static Rot steady_view(Steady *s, const double q[4], uint64_t t) {
     // Looking straight up or down, "level" means nothing and yaw spins: give in to the head there
     double poles = fmin(1, fmax(0, (80 * DEG - fabs(pitch)) / (20 * DEG)));
     double upright = s->level ? roll * (1 - poles) : roll;
-    if (!s->started || dt < 0 || dt > .5 || s->hz <= 0) {
+    // The headset was picked up, or tracking found itself again somewhere else: nothing to be calm about
+    int jumped = fabs(wrap(yaw - s->yaw.was)) * poles > JUMP || fabs(pitch - s->pitch.was) > JUMP;
+    if (!s->started || jumped || dt < 0 || dt > .5 || s->hz <= 0) {
         s->yaw = (Spring){yaw, 0, 0, yaw}; s->pitch = (Spring){pitch, 0, 0, pitch}; s->roll = (Spring){upright, 0, 0, upright};
         s->started = 1;
     } else if (dt > 0) {
