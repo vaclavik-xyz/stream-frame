@@ -366,8 +366,13 @@
   // unmutes on the first tap anywhere. The button and the "a" key toggle it after that.
   const soundBtn = document.getElementById("sound");
   const soundIco = document.getElementById("sound-ico");
+  // storage can be forbidden, and then even asking for it throws; the page has to work without
+  const store = {
+    get(key) { try { return localStorage.getItem(key); } catch (e) { return null; } },
+    set(key, value) { try { localStorage.setItem(key, value); } catch (e) {} },
+  };
   const SOUND_KEY = "streamframe.sound";
-  let wantSound = localStorage.getItem(SOUND_KEY) !== "0";
+  let wantSound = store.get(SOUND_KEY) !== "0";
   function paintSound() {
     const muted = !wantSound || v.muted;
     soundBtn.classList.toggle("muted", muted);
@@ -383,7 +388,7 @@
   function toggleSound() {
     if (v.muted) { wantSound = true; unmute(); }
     else { wantSound = false; v.muted = true; paintSound(); }
-    try { localStorage.setItem(SOUND_KEY, wantSound ? "1" : "0"); } catch (e) {}
+    store.set(SOUND_KEY, wantSound ? "1" : "0");
   }
   soundBtn.addEventListener("click", (e) => { e.stopPropagation(); toggleSound(); });
   document.addEventListener("pointerdown", () => { if (wantSound) unmute(); });
@@ -729,7 +734,7 @@
   let still = 0;
   function pollStatus() {
     if (resting) return;                                  // asking would keep the encoder awake
-    fetch(qs("status?t=" + Date.now())).then((r) => r.json()).then((j) => {
+    fetch(qs("status?watching=1&t=" + Date.now())).then((r) => r.json()).then((j) => {
       status = j;
       // capture starts with the first viewer, so one empty answer means nothing yet
       still = j.fps < 5 ? still + 1 : 0;
@@ -839,7 +844,7 @@
   const gbadge = document.getElementById("gazebadge");
   const gbtn = document.getElementById("gazebtn");
   let es = null, gazeTimer = null, sample = null, trail = [];
-  let gazeOn = (localStorage.getItem("streamframe.gaze") ?? localStorage.getItem("vrstream.gaze")) === "1";
+  let gazeOn = (store.get("streamframe.gaze") ?? store.get("vrstream.gaze")) === "1";
 
   function sizeCanvas() {
     const dpr = window.devicePixelRatio || 1;
@@ -902,7 +907,7 @@
 
   function gazeSet(on) {
     gazeOn = on;
-    localStorage.setItem("streamframe.gaze", on ? "1" : "0");
+    store.set("streamframe.gaze", on ? "1" : "0");
     gbtn.classList.toggle("on", on);
     // a plain interval, not requestAnimationFrame: rAF is throttled to zero in a background tab,
     // which is exactly where a stream like this often runs
@@ -926,13 +931,13 @@
   // in on a phone, where there is no keyboard.
   const hideBtn = document.getElementById("hide");
   const revealBtn = document.getElementById("reveal");
-  let chromeHidden = localStorage.getItem("streamframe.hud") === "0";
+  let chromeHidden = store.get("streamframe.hud") === "0";
 
   function setChromeHidden(hidden) {
     chromeHidden = hidden;
     document.body.classList.toggle("clean", hidden);
     hideBtn.setAttribute("aria-pressed", String(hidden));
-    localStorage.setItem("streamframe.hud", hidden ? "0" : "1");
+    store.set("streamframe.hud", hidden ? "0" : "1");
   }
   hideBtn.onclick = () => setChromeHidden(true);
   revealBtn.onclick = () => setChromeHidden(false);

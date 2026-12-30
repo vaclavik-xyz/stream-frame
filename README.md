@@ -187,6 +187,7 @@ curl -s http://<host>:8101/status | python3 -m json.tool
 --gaze-shm /dev/shm/eye-server.mmap            where that record lives
 --gaze-fov 100x90                              degrees the flat picture covers, for the reticle
 --gaze-csv auto|<dir>|<file>                   append gaze samples to a CSV (default: off)
+--gaze-limit 200M                              disk space that CSV may take, together with the one before it
 --record auto|<dir>        --record-time 300   --record-limit 20G
                                                write MP4 chunks (default: off); docs/recording.md
 --threads 0        --nice 10        --adapt / --no-adapt

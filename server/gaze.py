@@ -268,8 +268,10 @@ class GazeRecorder:
     COLUMNS = ("t_wall", "t_mono", "yaw", "pitch", "yaw_l", "pitch_l", "yaw_r", "pitch_r",
                "open_l", "open_r")
 
-    def __init__(self, path: str, flush_every: int = 60):
-        self.path = path
+    def __init__(self, path: str, flush_every: int = 60, limit: int = 0):
+        """`limit`: bytes this may take on disk. At half of it the file is put aside as <name>.old, in place of
+        the one before, and a new one begins. 0 = no limit."""
+        self.path, self.limit = path, limit
         self.flush_every = max(1, flush_every)
         self.error = ""
         self.samples = 0
@@ -320,8 +322,19 @@ class GazeRecorder:
         if self._fh is not None:
             try:
                 self._fh.flush()
+                full = self.limit and os.path.getsize(self.path) > self.limit // 2
             except OSError as exc:
                 self.error = f"flush failed: {exc.strerror or exc}"
+                return
+            if full:
+                self._fh.close()
+                try:
+                    os.replace(self.path, self.path + ".old")
+                except OSError as exc:
+                    self.error = f"cannot put {self.path} aside: {exc.strerror or exc}"
+                    self._fh = None
+                    return
+                self.start()
 
     def stop(self) -> None:
         self._flush()

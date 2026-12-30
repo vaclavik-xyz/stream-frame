@@ -15,8 +15,24 @@ All notable changes to this project are documented here. The format follows
   in the headset, type them in. The stream stands still while the code shows, because whatever is visible in
   the headset is in the stream too. The headset itself and whoever has the `--token` need no code;
   `--control open` keeps it as it was.
+- **The sound follows you to the headphones.** When SteamOS moves the sound to another device, the stream moves
+  along within ten seconds. Before, it stayed silent until the next start.
 - **The wearer's microphone**, mixed into the stream on request ("Sound" in the settings). Off by default, off
   again when the last viewer leaves, never remembered. The headset plays a sound when it goes on or off.
+
+### Changed
+- **A new installation records nothing.** The service used to write the video (up to 20 GB) and the gaze file from
+  the first day. Now recording starts when you switch it on in the settings. An update changes the service of
+  an existing installation too: if you want the gaze file, add `--gaze-csv` to it again.
+- The gaze file takes at most 200 MB together with the one before it (`--gaze-limit`), and a recording stops
+  when less than 2 GB are left on the disk.
+- Asking for `/status` no longer starts the encoder. `/status?watching=1` does what `/status` did.
+
+### Fixed
+- The player page stayed black in browsers that forbid storage.
+- A video chip that failed once was given up until the daemon restarted. It is asked again after a minute.
+- A system clock that gets set, after a boot or a sleep, no longer freezes live video.
+- Stopping the service could kill a program that was talking to SteamVR, and take SteamVR down with it.
 
 ## [0.2.0] - 2026-12-29
 

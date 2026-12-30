@@ -160,6 +160,16 @@ def record_files(directory: str) -> list[dict]:
     return out
 
 
+KEEP_FREE = 2 * 1024 ** 3            # games and SteamOS need the last two gigabytes more than a recording does
+
+
+def disk_nearly_full(directory: str) -> bool:
+    try:
+        return shutil.disk_usage(directory).free < KEEP_FREE
+    except OSError:
+        return False
+
+
 def prune_recordings(directory: str, limit: int) -> int:
     """Delete the oldest chunks once the folder exceeds the limit; never the newest one."""
     files = record_files(directory)
@@ -203,6 +213,7 @@ class Config:
     gaze: str = "auto"                 # off | auto (when the eye server exists) | path
     gaze_shm: str = "/dev/shm/eye-server.mmap"
     gaze_fov: str = "100x90"           # approximate, only used to place the reticle
+    gaze_limit: str = "200M"           # what the gaze recording may take on disk, 0 = no limit
     gaze_csv: str = ""                 # "" = no recording, "auto" = <hls_dir>/gaze.csv, or a path
     threads: int = 0                   # x264 threads, 0 = whatever x264 picks
     nice: int = 10                     # run ffmpeg at this nice level so a game keeps the CPU it needs
@@ -491,6 +502,10 @@ class Encoder:
         self._mic_kept = False                # segments kept for clips may have it, even when it is off by now
         self._hw_path: str | None = None      # None = not looked for yet, "" = there is none
         self._hw_failed = False
+        self._hw_back = False                 # ... and answers again
+        self._hw_for, self._hw_again = 60.0, 0.0     # seconds until it is asked again, and when that is
+        self._heard: tuple = (None, None)     # sound source and microphone of the running session
+        self._heard_next: tuple | None = None
         self._encoder_name = ""
         self.quality = quality.Quality()
         want = cfg.want
@@ -510,7 +525,9 @@ class Encoder:
         self.sessions = 0          # encoder sessions started
         self.last_exit: int | None = None
         self.last_error = ""
-        self.started_at = 0.0
+        self.started_at = 0.0      # wall clock, for people
+        self._up_since = 0.0
+        self._clock = 0.0          # wall clock minus monotonic when the session began
         self._seq_no: int | None = None
         self._readers_at = 0.0
         self._readers_n = 0
@@ -578,7 +595,7 @@ class Encoder:
             return self._proc is not None and self._proc.poll() is None
 
     def uptime(self) -> float:
-        return time.time() - self.started_at if self.started_at else 0.0
+        return time.monotonic() - self._up_since if self._up_since else 0.0
 
     def restart(self) -> None:
         """Re-run the pipeline (e.g. after MediaMTX came back and the RTSP branch is dead)."""
@@ -781,10 +798,11 @@ class Encoder:
                     self.request.rest()                  # the compositor gets its time back
                 self.pose.stop()
                 self._sound_back, self._mute_until = False, 0.0      # the next viewer gets a fresh try
+                self._hw_failed, self._hw_back, self._hw_for = False, False, 60.0
                 self._want.wait()
             if self._shutdown.is_set() or not self._want.is_set():
                 continue
-            began = time.time()
+            began = time.monotonic()
             try:
                 rc = self._run_session()
             except Exception as exc:                      # never let the supervisor die
@@ -795,7 +813,7 @@ class Encoder:
             self._seq_no = None                          # re-seed from disk next session
             if self._shutdown.is_set() or not self._want.is_set():
                 continue                                 # intentional stop
-            if time.time() - began > 10:
+            if time.monotonic() - began > 10:
                 self.restarts = 0                        # it ran fine; this is a fresh crash
             self.restarts += 1
             self._shutdown.wait(min(0.2 * self.restarts, 3.0))
@@ -867,10 +885,13 @@ class Encoder:
         if hw:
             began = time.monotonic()
             rc = self._run_pipeline(width, height, f"{width}x{height}, hardware", self._watch_hw, hw)
-            if rc not in (0, None) and time.monotonic() - began < 10 and self._want.is_set():
-                self._hw_failed = True
-                log("hardware encoder failed, using x264 until the daemon restarts (see "
+            if time.monotonic() - began > 10:
+                self._hw_for = 60.0
+            elif rc not in (0, None) and self._want.is_set():
+                self._hw_failed, self._hw_again = True, time.monotonic() + self._hw_for
+                log(f"hardware encoder failed, using x264 for {self._hw_for:.0f} s at least (see "
                     "/tmp/streamframe-ffmpeg.log)")
+                self._hw_for = min(self._hw_for * 2, 900.0)
             return rc
         return self._run_pipeline(width, height, f"{width}x{height}",
                                   lambda proc: self._feed(proc, frame_bytes))
@@ -903,6 +924,53 @@ class Encoder:
             threading.Thread(target=probe, name="sound-probe", daemon=True).start()
         return False
 
+    def _hw_is_due(self) -> bool:
+        """True once the video chip that had failed answers again. x264 costs the game a core and more, so a
+        chip that was only busy for a moment must not be given up for the rest of the evening."""
+        if self._hw_back:
+            self._hw_back = self._hw_failed = False
+            log("the hardware encoder answers again")
+            return True
+        if self._hw_failed and time.monotonic() >= self._hw_again:
+            self._hw_again = time.monotonic() + self._hw_for
+
+            def probe() -> None:
+                try:
+                    self._hw_back = subprocess.run([self._hw_path, "--probe"], capture_output=True, timeout=5).returncode == 0
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            threading.Thread(target=probe, name="hw-probe", daemon=True).start()
+        return False
+
+    def _clock_was_set(self) -> bool:
+        """Picture and sound are stamped with the wall clock. When that gets set, after a boot or a sleep, the
+        stamps jump with it, and players stand still until they have caught up."""
+        moved = time.time() - time.monotonic() - self._clock
+        if abs(moved) < 0.3:
+            return False
+        log(f"the clock was set by {moved:+.1f} s, starting the stream over")
+        return True
+
+    def _start_over(self) -> bool:
+        """Something changed under the running session that only a new one can take in."""
+        return self._sound_is_due() or self._hw_is_due() or self._clock_was_set()
+
+    def follow_sound(self) -> None:
+        """Headphones plugged in or out: the sound moves to another device, so listen there. Asked every few
+        seconds; the same new answer twice counts, because devices come and go while they switch."""
+        if not self.alive() or self._mute_until:
+            return
+        sound, mic = self._heard
+        now = ((resolve_audio(self.cfg) if self._game_sound and self.cfg.audio == "auto" else None) or sound,
+               (resolve_mic() if self._mic else None) or mic)
+        if now == self._heard:
+            self._heard_next = None
+        elif now == self._heard_next:
+            log(f"audio: the sound moved to {now[0] or now[1]}, following it")
+            self._heard_next, self._sound_back = None, True
+        else:
+            self._heard_next = now
+
     def _watch_device(self, proc: subprocess.Popen) -> int:
         return self._watch(proc, lambda: None)
 
@@ -928,7 +996,7 @@ class Encoder:
             if mux is not None and mux.poll() is not None:
                 self.last_error = f"muxer exited (rc={mux.returncode})"
                 break                                 # HLS and sound are gone; start the pair again
-            if self._sound_is_due():
+            if self._start_over():
                 break
             tick()
             time.sleep(0.1)
@@ -959,11 +1027,13 @@ class Encoder:
             cfg.mic = False
             log("microphone: there is none, switched off")
         with_mic = bool(mic)
+        self._heard, self._heard_next = (audio, mic), None
         self._mic_kept |= with_mic
         if mic and not audio:
             audio, mic = mic, None                       # nothing else to hear
         opus = bool(audio) and bool(cfg.rtsp_url) and libopus_available()
         epoch = time.time()
+        self._clock = epoch - time.monotonic()
         push = mux = None
         fferr = self._ffmpeg_log()
         began = time.monotonic()
@@ -997,7 +1067,7 @@ class Encoder:
                 self._mic = with_mic
                 tell_wearer(with_mic)
             self.sessions += 1
-            self.started_at = time.time()
+            self.started_at, self._up_since = time.time(), time.monotonic()
             log(f"encoder started (layout={cfg.layout}, {what}, {cfg.bitrate})")
             return drive(proc)
         finally:
@@ -1086,7 +1156,7 @@ class Encoder:
                 if mux is not None and mux.poll() is not None:
                     self.last_error = f"muxer exited (rc={mux.returncode})"
                     break                             # HLS and sound are gone; start the pair again
-                if self._sound_is_due():
+                if self._start_over():
                     break
                 now = time.monotonic()
                 if now - t_stat > 2:
@@ -1189,7 +1259,7 @@ class Encoder:
 # ----------------------------------------------------------------------------- http
 
 
-LAST_REQUEST = 0.0
+LAST_REQUEST = 0.0                 # monotonic: a clock that gets set must not look like an hour without viewers
 
 
 class Runtime:
@@ -1217,7 +1287,7 @@ class Runtime:
         rec = None
         csv_path = self.cfg.gaze_csv_path()
         if csv_path:
-            rec = GazeRecorder(csv_path)
+            rec = GazeRecorder(csv_path, limit=mem_suffix(self.cfg.gaze_limit))
             if rec.start():
                 src.on_sample = rec.write
                 log(f"gaze: recording to {csv_path}")
@@ -1690,7 +1760,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._json({"error": "this request came from another site"}, 403)
             return
         if url.path == "/whep":
-            LAST_REQUEST = time.time()
+            LAST_REQUEST = time.monotonic()
             self.enc.ensure()
             self._whep("POST")
             return
@@ -1706,7 +1776,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._pair(pair, payload)
             return
         if url.path == "/api/quality":
-            LAST_REQUEST = time.time()
+            LAST_REQUEST = time.monotonic()
             if self.enc.uptime() < 5:
                 payload.pop("freezes", None)          # that was our own restart, not the connection
             viewer = f"{self.client_address[0]} {str(payload.get('id', ''))[:16]}"
@@ -1714,7 +1784,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._json({"ok": True})
             return
         if url.path == "/api/clip":
-            LAST_REQUEST = time.time()
+            LAST_REQUEST = time.monotonic()
             try:
                 result = clips.make_clip(self.cfg, payload.get("seconds", 30))
             except (ValueError, TypeError) as exc:
@@ -1734,7 +1804,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._json({"error": str(exc), "rolled_back": True,
                         "settings": prefs.current(self.cfg)}, 409)
             return
-        LAST_REQUEST = time.time()
+        LAST_REQUEST = time.monotonic()
         self._json({"ok": True, **result})
 
     def do_GET(self):
@@ -1770,7 +1840,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return
         if path == "/wake":                       # MediaMTX runOnDemand target, no token needed
             self.enc.ensure()
-            LAST_REQUEST = time.time()
+            LAST_REQUEST = time.monotonic()
             self._json({"waking": True}, head=head)
             return
         if not self._authorized(query):
@@ -1787,8 +1857,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._refuse_control(head)
             return
 
-        LAST_REQUEST = time.time()
-        self.enc.ensure()
+        # Only what somebody watches with starts the encoder and keeps it going. Anything else may ask for the
+        # state as often as it likes without waking the headset.
+        if path in ("/", "/index.html", "/live.m3u8") or path.endswith(".ts") or (path == "/status" and "watching" in query):
+            LAST_REQUEST = time.monotonic()
+            self.enc.ensure()
 
         if path == "/api/settings":
             may, me = self._may_control(), self._paired()
@@ -2202,16 +2275,22 @@ def watchdog(cfg: Config, enc: Encoder, ring: FrameRing) -> None:
                 enc.quality.too_slow()
         if enc.alive() and enc._encoder_name == "x264":
             enc.follow_quality()
+        enc.follow_sound()
         if ticks % 6 == 0:                     # every 30 s is plenty for a size cap
             rec_dir = cfg.record_dir()
             if rec_dir:
                 removed = prune_recordings(rec_dir, cfg.record_limit_bytes())
                 if removed:
                     log(f"record: pruned {removed} old chunk(s) to stay under {cfg.record_limit}")
+                if enc.alive() and disk_nearly_full(rec_dir):
+                    # whatever fills the disk, older recordings are not the price for it
+                    log(f"record: less than {fmt_size(KEEP_FREE)} left on the disk, recording stops")
+                    cfg.record = ""
+                    enc.restart()
         try:
             if not enc.wanted():
                 continue
-            if LAST_REQUEST and time.time() - LAST_REQUEST > cfg.idle and enc.readers() == 0:
+            if LAST_REQUEST and time.monotonic() - LAST_REQUEST > cfg.idle and enc.readers() == 0:
                 log("idle, stopping encoder")
                 enc.quality.reset()
                 enc.stop(wait=4.0)          # returns once the child is reaped
@@ -2250,6 +2329,7 @@ def build_config(argv=None) -> Config:
                                                          "/dev/shm/eye-server.mmap"))
     ap.add_argument("--gaze-csv", default=_env("GAZE_CSV", ""),
                     help='append every gaze sample to a CSV: "auto" = <hls-dir>/gaze.csv, or a path')
+    ap.add_argument("--gaze-limit", default="200M", help="disk space the gaze recording may take, 0 = no limit")
     ap.add_argument("--gaze-fov", default=_env("GAZE_FOV", "100x90"),
                     help="horizontal x vertical degrees the flat image covers, for reticle placement")
     ap.add_argument("--source", default=_env("SOURCE", "ring"),
@@ -2303,6 +2383,7 @@ def build_config(argv=None) -> Config:
     if a.no_settings:
         a.settings = ""
     mem_suffix(a.bitrate)                      # fail fast on a bad bitrate
+    mem_suffix(a.gaze_limit)
     cfg = Config(**{k: v for k, v in vars(a).items() if k in Config.__dataclass_fields__})
     if cfg.source not in ("ring", "") and not cfg.v4l2_device():
         raise SystemExit(f"--source must be 'ring' or 'v4l2:<device>', got {cfg.source!r}")
