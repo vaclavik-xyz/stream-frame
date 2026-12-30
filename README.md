@@ -123,6 +123,12 @@ SteamVR already mirrors (which is what you want on a TV anyway). Test it first w
 
 ## Quick start
 
+With a double click: open the desktop of the headset, download `stream-frame-install.desktop` from the
+[newest release](https://github.com/vaclavik-xyz/stream-frame/releases/latest), double-click it, then "Execute" and
+"Continue". It ends with the address for your TV or phone. [Step by step](docs/install.md#with-a-double-click).
+
+Or in a terminal:
+
 ```bash
 # on the headset: download stream-frame-<version>-linux-arm64.tar.gz from the releases page, then
 tar xzf stream-frame-*-linux-arm64.tar.gz && cd stream-frame-*/

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Install Stream Frame
+Comment=Watch this headset on a TV, phone or computer
+Icon=system-software-install
+Terminal=false
+Exec=bash -c "f=\\$(mktemp); if curl -fsSL --retry 2 https://github.com/vaclavik-xyz/stream-frame/releases/latest/download/stream-frame-setup.sh -o \\$f; then bash \\$f; else kdialog --title 'Stream Frame' --error 'The download did not work. Is the headset connected to the internet?'; fi; rm -f \\$f"

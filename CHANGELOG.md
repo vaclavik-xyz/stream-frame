@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Installing with a double click.** `stream-frame-install.desktop` downloads the right package, checks and installs
+  it, and shows the address and a code for the phone. No terminal needed.
+- **An icon in the menu**, "Stream Frame": is it running, who watches, turn it off or on, show the address, remove it.
+- `scripts/uninstall.sh` takes away exactly what the installer brought.
+
+### Changed
+- An update that replaces a service file somebody had changed keeps the old one as `streamframe.service.before-update`.
+
 ## [0.2.0] - 2026-12-30
 
 Updating from 0.1.0:

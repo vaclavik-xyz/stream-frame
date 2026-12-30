@@ -104,6 +104,21 @@ done
 run install -m 644 "$REPO/config/mediamtx.yml"    "$PREFIX/config/mediamtx.yml"
 run install -d "$PREFIX/scripts"
 run install -m 755 "$REPO/scripts/smoke-test.sh"  "$PREFIX/scripts/smoke-test.sh"
+run install -m 755 "$REPO/scripts/app.py"         "$PREFIX/scripts/app.py"
+run install -m 644 "$REPO/scripts/qrpng.py"       "$PREFIX/scripts/qrpng.py"
+run install -m 755 "$REPO/scripts/uninstall.sh"   "$PREFIX/scripts/uninstall.sh"
+if [[ $DRY -eq 0 ]]; then
+  # what uninstall.sh may take away again: people keep their own things in this folder too
+  { printf '%s\n' bin/{sfenc,sfpose,sfcode,mediamtx} layer/libvrcap.so config/mediamtx.yml \
+      scripts/{smoke-test.sh,app.py,qrpng.py,uninstall.sh}
+    (cd "$REPO" && printf '%s\n' server/*.py server/web/*); } > "$PREFIX/installed-files"
+fi
+
+say "adding the icon to the menu"
+APPS="${HOME}/.local/share/applications"
+run install -d "$APPS"
+if [[ $DRY -eq 1 ]]; then echo "  + write $APPS/stream-frame.desktop"
+else sed "s|@PREFIX@|$(esc "$PREFIX")|g" "$REPO/config/stream-frame.desktop" > "$APPS/stream-frame.desktop"; fi
 
 say "registering the layer with the Vulkan loader"
 MANIFEST_DIR="${HOME}/.local/share/vulkan/implicit_layer.d"
@@ -175,8 +190,12 @@ UNITS="${HOME}/.config/systemd/user"
 run install -d "$UNITS"
 if [[ $DRY -eq 0 ]]; then
   [[ -n "$PYTHON_BIN" ]] || { echo "python3 disappeared" >&2; exit 1; }
-  sed -e "s|@PYTHON@|$(esc "$PYTHON_BIN")|" -e "s|%h/stream-frame|$(esc "$PREFIX")|g" \
-      "$REPO/systemd/streamframe.service" > "$UNITS/streamframe.service"
+  NEW_UNIT="$(sed -e "s|@PYTHON@|$(esc "$PYTHON_BIN")|" -e "s|%h/stream-frame|$(esc "$PREFIX")|g" "$REPO/systemd/streamframe.service")"
+  if [[ -f "$UNITS/streamframe.service" && "$(cat "$UNITS/streamframe.service")" != "$NEW_UNIT" ]]; then
+    cp "$UNITS/streamframe.service" "$UNITS/streamframe.service.before-update"
+    echo "  the service file changes; the one before is $UNITS/streamframe.service.before-update"
+  fi
+  printf '%s\n' "$NEW_UNIT" > "$UNITS/streamframe.service"
   sed -e "s|%h/stream-frame|$(esc "$PREFIX")|g" \
       "$REPO/systemd/mediamtx.service" > "$UNITS/mediamtx.service"
   # the port is an override, so the unit copy stays readable and re-installs cleanly

@@ -37,6 +37,8 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: the installer for a double click, made for exactly these two packages
+        run: ./scripts/make-setup.sh dist
       - name: draft release with the changelog of this version
         env:
           GH_TOKEN: ${{ github.token }}
