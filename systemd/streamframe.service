@@ -2,8 +2,7 @@
 Description=Stream Frame — live VR compositor stream (HLS + RTSP/WebRTC)
 Documentation=https://github.com/vaclavik-xyz/stream-frame
 After=network-online.target steamvr.service
-# mediamtx is PartOf this unit, which stops it along but does not start it again
-Wants=network-online.target mediamtx.service
+Wants=network-online.target
 
 [Service]
 Type=simple
