@@ -4,7 +4,8 @@
     app.py --setup      install or update from the folder this file lies in, then show the address
     app.py              is it running, who watches; turn it off or on, show the address, remove it
 
-SteamOS brings kdialog and zenity, and either is enough. Without both it asks in the terminal.
+The window is window.py and ui/Main.qml, drawn by the qml6 that Plasma brings. Without it the same questions come
+as plain windows of kdialog or zenity, and without those in the terminal.
 """
 from __future__ import annotations
 
@@ -18,7 +19,9 @@ import sys
 import tempfile
 import time
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
+from typing import NamedTuple
 
 import qrpng
 
@@ -191,6 +194,69 @@ def version(folder: Path) -> str:
         return ""
 
 
+def _bytes(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return b""
+
+
+# ------------------------------------------------------------------------------- what can be done
+
+
+class Installed(NamedTuple):
+    ok: bool
+    trouble: str            # why not, or what is missing although it worked
+    restart: bool           # SteamVR runs, and without the layer that is installed now
+
+
+def _services(prefix: Path) -> list[str]:
+    return [s for s in SERVICES if s != "mediamtx.service" or (prefix / "bin" / "mediamtx").exists()]
+
+
+def last_words() -> str:
+    return "It does not start. What it says:\n\n" + systemctl("status", "--no-pager", "-n", "6", "streamframe.service").stdout[-900:]
+
+
+def install(source: Path, prefix: Path, progress: Callable[[str], None] = lambda line: None) -> Installed:
+    """Run the installer, start the service, wait until it answers. `progress` hears every line."""
+    before, was, said = layer_in_use(prefix), _bytes(prefix / LAYER), []
+    with subprocess.Popen(["bash", str(source / "scripts" / "install.sh"), "--prefix", str(prefix), "--port", str(port())],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as run:
+        assert run.stdout is not None
+        for line in run.stdout:
+            said.append(line)
+            progress(line)
+    with contextlib.suppress(OSError):
+        (prefix / "install.log").write_text("".join(said))
+    if run.returncode != 0:
+        return Installed(False, "".join(said[-6:]).strip(), False)
+    systemctl("start", *_services(prefix))
+    if not answers(20):
+        return Installed(False, last_words(), False)
+    late = "" if (prefix / "bin" / "mediamtx").exists() else (
+        "The part for live video could not be downloaded, so the picture is 2 to 3 seconds late. "
+        "Run the installer again when the connection is better.")
+    # nothing to do when the compositor already runs this very layer, or will load it when it starts
+    return Installed(True, late, before is False or bool(before and _bytes(prefix / LAYER) != was))
+
+
+def switch(prefix: Path, on: bool) -> None:
+    systemctl("enable" if on else "disable", "--now", *(_services(prefix) if on else SERVICES))
+
+
+def remove(prefix: Path) -> str:
+    """What went wrong, "" when it is gone."""
+    done = subprocess.run(["bash", str(prefix / "scripts" / "uninstall.sh"), "--prefix", str(prefix)],
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return "" if done.returncode == 0 else "It could not be removed:\n\n" + done.stdout[-600:]
+
+
+def restart_steamvr_now() -> None:
+    # systemd does it by itself: the window that asked may be the first thing that goes
+    systemctl("--no-block", "restart", "steamvr.service")
+
+
 # --------------------------------------------------------------------------------- the windows
 
 
@@ -216,8 +282,7 @@ def restart_steamvr(ui: Windows) -> None:
     if ui.choose("SteamVR has to start once more, so that the picture can be taken from it.\n"
                  "That closes the game you are playing, and this desktop if it is shown inside the headset.",
                  [("later", "Later"), ("now", "Restart SteamVR now")]) == "now":
-        # systemd does it by itself: this window may be the first thing that goes
-        systemctl("--no-block", "restart", "steamvr.service")
+        restart_steamvr_now()
     else:
         ui.tell("Fine. The stream works after the next start of SteamVR, or after the headset was off.")
 
@@ -229,59 +294,39 @@ def setup(ui: Windows, source: Path, prefix: Path) -> int:
                   f"the headset and does nothing until somebody watches.\n\nIt goes to {prefix}, and an icon in the menu "
                   "turns it off or removes it.", "Update" if old and old != new else "Install", "Cancel"):
         return 1
-    before, was = layer_in_use(prefix), _bytes(prefix / LAYER)
     with ui.busy("Installing. This takes about a minute."):
-        done = subprocess.run(["bash", str(source / "scripts" / "install.sh"), "--prefix", str(prefix), "--port", str(port())],
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        with contextlib.suppress(OSError):
-            (prefix / "install.log").write_text(done.stdout)
-        if done.returncode == 0:
-            systemctl("start", *(s for s in SERVICES if s != "mediamtx.service" or (prefix / "bin" / "mediamtx").exists()))
-        up = done.returncode == 0 and answers(20)
-    if done.returncode != 0:
-        ui.tell("Stream Frame could not be installed:\n\n" + "\n".join(done.stdout.strip().splitlines()[-6:]), bad=True)
+        result = install(source, prefix)
+    if not result.ok:
+        ui.tell("The installation stopped. This is the last thing it said:\n\n" + result.trouble, bad=True)
         return 1
-    if not up:
-        ui.tell("Stream Frame is installed, but it does not start. What it says:\n\n"
-                + systemctl("status", "--no-pager", "-n", "6", "streamframe.service").stdout[-900:], bad=True)
-        return 1
-    if not (prefix / "bin" / "mediamtx").exists():
-        ui.tell("One part could not be downloaded (MediaMTX), so the picture will be 2 to 3 seconds late. "
-                "Run the installer again when the connection is better.")
+    if result.trouble:
+        ui.tell(result.trouble)
     show_address(ui, "Stream Frame is installed.\n\n")
-    # nothing to do when the compositor already runs this very layer, or will load it when it starts
-    if before is False or (before and _bytes(prefix / LAYER) != was):
+    if result.restart:
         restart_steamvr(ui)
     return 0
-
-
-def _bytes(path: Path) -> bytes:
-    try:
-        return path.read_bytes()
-    except OSError:
-        return b""
 
 
 def state() -> tuple[bool, str]:
     """Is it on, and a sentence about it."""
     if not fetch("/healthz").get("ok"):
         on = systemctl("is-active", "streamframe.service").stdout.strip() in ("active", "activating")
-        return on, "It is starting." if on else "It is off."
+        return on, "It is starting." if on else "It stays off until you turn it on again."
     status = fetch("/status")
     watching = status.get("readers") or 0
     if status.get("resting"):
-        return True, "It is on and rests, because nobody wears the headset."
+        return True, "It rests, because nobody wears the headset."
     if watching:
-        return True, f"It is on, and {watching} {'screen is' if watching == 1 else 'screens are'} watching."
+        return True, "One screen is watching." if watching == 1 else f"{watching} screens are watching."
     if status.get("encoder"):        # over HLS nobody can be counted, and the last viewer may just have left
-        return True, "It is on, and the picture is being sent."
-    return True, "It is on. Nobody is watching right now, so it does nothing."
+        return True, "The picture is being sent."
+    return True, "Nobody is watching right now, so it does nothing."
 
 
 def control(ui: Windows, prefix: Path) -> int:
     while True:
         on, sentence = state()
-        head = f"Stream Frame {version(prefix)}\n{sentence}"
+        head = f"Stream Frame {version(prefix)} is {'on' if on else 'off'}.\n{sentence}"
         if on and layer_in_use(prefix) is False:
             head += "\nIt gets no picture until SteamVR was restarted."
         items = [("address", "Show the address and a code for the phone")] if on else []
@@ -297,22 +342,18 @@ def control(ui: Windows, prefix: Path) -> int:
         elif chosen == "steamvr":
             restart_steamvr(ui)
         elif chosen == "off":
-            systemctl("disable", "--now", *SERVICES)
+            switch(prefix, False)
         elif chosen == "on":
-            have = [s for s in SERVICES if s != "mediamtx.service" or (prefix / "bin" / "mediamtx").exists()]
             with ui.busy("Starting."):
-                systemctl("enable", "--now", *have)
+                switch(prefix, True)
                 up = answers(20)
             if not up:
-                ui.tell("It does not start. What it says:\n\n"
-                        + systemctl("status", "--no-pager", "-n", "6", "streamframe.service").stdout[-900:], bad=True)
+                ui.tell(last_words(), bad=True)
         elif chosen == "remove" and ui.choose("Remove Stream Frame from this headset?\nRecordings and settings stay.",
                                               [("keep", "Keep it"), ("remove", "Remove it")]) == "remove":
-            done = subprocess.run(["bash", str(prefix / "scripts" / "uninstall.sh"), "--prefix", str(prefix)],
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            ui.tell("Stream Frame is gone." if done.returncode == 0 else "It could not be removed:\n\n" + done.stdout[-600:],
-                    bad=done.returncode != 0)
-            return done.returncode
+            trouble = remove(prefix)
+            ui.tell(trouble or "Stream Frame is removed.", bad=bool(trouble))
+            return 1 if trouble else 0
 
 
 def main(argv: list[str]) -> int:
@@ -323,12 +364,17 @@ def main(argv: list[str]) -> int:
     if os.geteuid() == 0:
         ui.tell("Please run this as the normal user, not as root.", bad=True)
         return 1
-    if argv:
-        return setup(ui, HERE, Path(os.environ.get("STREAMFRAME_PREFIX") or Path.home() / "stream-frame"))
-    return control(ui, HERE)
+    import window  # it needs this module
+
+    prefix = Path(os.environ.get("STREAMFRAME_PREFIX") or Path.home() / "stream-frame") if argv else HERE
+    done = window.run(window.Desk(prefix, HERE if argv else None))
+    if done is not None:
+        return done
+    return setup(ui, HERE, prefix) if argv else control(ui, prefix)      # no QML here: plain questions, the same work
 
 
 if __name__ == "__main__":
+    sys.modules["app"] = sys.modules["__main__"]                          # one module, whoever imports it
     try:
         sys.exit(main(sys.argv[1:]))
     except (KeyboardInterrupt, EOFError):

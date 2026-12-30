@@ -45,7 +45,7 @@ else
   echo "  ! an older version installed them and left no list: run the installer of the new one first, then this again" >&2
 fi
 rm -rf "$PREFIX"/{server,scripts}/__pycache__
-rmdir "$PREFIX"/server/web "$PREFIX"/{bin,layer,config,server,scripts} "$PREFIX" 2>/dev/null || true
+rmdir "$PREFIX"/server/web "$PREFIX"/scripts/ui "$PREFIX"/{bin,layer,config,server,scripts} "$PREFIX" 2>/dev/null || true
 if [[ $SETTINGS -eq 1 ]]; then rm -f "$HOME/.config/streamframe/"{settings,paired}.json; rmdir "$HOME/.config/streamframe" 2>/dev/null || true; fi
 
 if [[ -d "$PREFIX" ]]; then echo "  left alone in $PREFIX, not ours: $(ls -A "$PREFIX" | head -5 | tr '\n' ' ')"; fi

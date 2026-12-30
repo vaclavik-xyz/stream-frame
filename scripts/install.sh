@@ -109,11 +109,14 @@ run install -d "$PREFIX/scripts"
 run install -m 755 "$REPO/scripts/smoke-test.sh"  "$PREFIX/scripts/smoke-test.sh"
 run install -m 755 "$REPO/scripts/app.py"         "$PREFIX/scripts/app.py"
 run install -m 644 "$REPO/scripts/qrpng.py"       "$PREFIX/scripts/qrpng.py"
+run install -m 644 "$REPO/scripts/window.py"      "$PREFIX/scripts/window.py"
+run install -d "$PREFIX/scripts/ui"
+run install -m 644 "$REPO/scripts/ui/Main.qml"    "$PREFIX/scripts/ui/Main.qml"
 run install -m 755 "$REPO/scripts/uninstall.sh"   "$PREFIX/scripts/uninstall.sh"
 if [[ $DRY -eq 0 ]]; then
   # what uninstall.sh may take away again: people keep their own things in this folder too
   { printf '%s\n' bin/{sfenc,sfpose,sfcode,mediamtx} layer/libvrcap.so config/mediamtx.yml \
-      scripts/{smoke-test.sh,app.py,qrpng.py,uninstall.sh}
+      scripts/{smoke-test.sh,app.py,window.py,ui/Main.qml,qrpng.py,uninstall.sh}
     (cd "$REPO" && printf '%s\n' server/*.py server/web/*); } > "$PREFIX/installed-files"
 fi
 

@@ -8,7 +8,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 - **Installing with a double click.** `stream-frame-install.desktop` downloads the right package, checks and installs
-  it, and shows the address and a code for the phone. No terminal needed.
+  it, and shows the address and a code for the phone, in a window of its own. No terminal needed.
 - **An icon in the menu**, "Stream Frame": is it running, who watches, turn it off or on, show the address, remove it.
 - `scripts/uninstall.sh` takes away exactly what the installer brought.
 

@@ -20,7 +20,8 @@ It downloads the package for the machine, checks it, installs it, and shows the 
 the end it asks before it restarts SteamVR. Running it again later installs the newest version.
 
 "Stream Frame" in the menu of the desktop tells whether it runs and who watches, turns it off and on, shows the
-address again and removes it (`scripts/app.py`; the windows are kdialog and zenity, which SteamOS has).
+address again and removes it. (`scripts/window.py` and `scripts/ui/Main.qml`, drawn by the `qml6` of Plasma. A
+desktop without it gets the same questions as plain kdialog or zenity windows, `scripts/app.py`.)
 
 ## One shot
 
