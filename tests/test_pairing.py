@@ -58,6 +58,7 @@ def wrong(code):
 def test_the_right_code_makes_a_device_that_is_remembered(pair):
     asked = pair.start("Safari on Mac", "192.168.0.10")
     code, who = pair.screen.codes[0]
+    assert asked["seconds"] == pairing.VALID_FOR          # until then the page may offer the field
     assert asked["shown"] and len(code) == 6 and "Safari on Mac" in who and code not in json.dumps(asked)
     secret = pair.confirm(asked["id"], f" {code[:3]} {code[3:]} ")
     assert pair.known(secret) and pair.screen.cleared == 1
@@ -263,6 +264,24 @@ def test_a_stranger_watches_but_changes_nothing(site):
     assert site("GET", "/api/pair/code")[0] == 403
     assert site("POST", "/api/settings", {"mic": True}, Cookie=f"{pairing.COOKIE}=guess")[0] == 403
     assert not site.changed
+
+
+@pytest.mark.parametrize("path", ["/gaze.csv", "/gaze%2Ecsv", "/./gaze.csv", "//gaze.csv", "/x/../gaze.csv", "/gaze.csv/", "/gaze.csv?a=1",
+                                  "/", "/clips/", "/clips/gaze.csv", "/recordings%2Frec-1.mp4", "/gaze.csv%00.m3u8", "/../gaze.csv/live.m3u8"])
+def test_no_spelling_of_a_path_gets_the_gaze_file(site, tmp_path, path):
+    site.cfg.gaze_csv = "auto"
+    (tmp_path / "gaze.csv").write_text("where the wearer looked")
+    for method in ("GET", "HEAD"):
+        code, body, _ = site(method, path)
+        assert b"where the wearer" not in (body if isinstance(body, bytes) else json.dumps(body).encode())
+        assert path == "/" or code in (403, 404)
+
+
+def test_viewers_still_get_the_delayed_stream(site, tmp_path):
+    (tmp_path / "live.m3u8").write_text("#EXTM3U\n#EXTINF:1,\nlive1.ts\n")
+    (tmp_path / "live1.ts").write_bytes(b"G" * 188)
+    assert b"live1.ts" in site("GET", "/live.m3u8?t=5")[1] and site("GET", "/live1.ts")[1] == b"G" * 188
+    assert site("GET", "/clips")[0] == 403
 
 
 def test_pairing_opens_the_settings_for_that_device_only(site):

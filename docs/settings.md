@@ -29,13 +29,13 @@ real lens (`docs/architecture.md`); the panel shows them only while a stream use
 
 ## Who may change it
 
-Everybody who reaches the page may watch and see the settings. Changing them, the recordings and the gaze file
-take a paired device (`server/pairing.py`):
+Everybody who reaches the page may watch and see the settings. Changing them, the recordings, the list of clips and
+the gaze file take a paired device (`server/pairing.py`):
 
 1. "Show a code in the headset" stops the capture, waits until the compositor hands over no more frames, and
    only then shows six digits in front of the wearer (`bin/sfcode`, an overlay of SteamVR). What the headset
    shows is what the stream shows, so without that the one who asks could read the code there.
-2. The code is good for 90 seconds, five guesses and the one browser that asked. After three requests that came
+2. The code disappears after a minute and the stream goes on; it is good for 90 seconds, five guesses and the one browser that asked. After three requests that came
    to nothing the next one has to wait, a minute at first, a quarter of an hour in the end.
 3. The browser gets a cookie for a year. `~/.config/streamframe/paired.json` keeps only its hash; the devices
    are listed at the end of the settings and can be removed there. The cookie belongs to one address:

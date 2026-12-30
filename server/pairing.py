@@ -147,7 +147,7 @@ class Pairing:
             if self._pending is not pending and self.screen:      # given up meanwhile
                 self.screen.clear()
         self._log(f"pairing: {name} at {address} asks, the code is {'in the headset' if shown else 'not shown'}")
-        return {"id": pending["id"], "shown": shown, "seconds": SHOW_FOR if shown else VALID_FOR}
+        return {"id": pending["id"], "shown": shown, "seconds": max(0, int(pending["until"] - self._clock()))}
 
     def confirm(self, request: str, code: str) -> str:
         """The new device's secret. Raises Refused when the code is wrong."""
@@ -285,7 +285,7 @@ def main() -> int:
         print(f"no answer from the daemon on this machine: {exc}", file=sys.stderr)
         return 1
     if not pending.get("code"):
-        print("nobody is asking for a code. Press “pair this device” in the settings of the page first.")
+        print("nobody is asking for a code. In the settings of the page, press “show a code in the headset” first.")
         return 1
     print(f"{pending['code'][:3]} {pending['code'][3:]}   for {pending['name']}")
     return 0

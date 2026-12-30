@@ -13,6 +13,7 @@ costs nothing and cannot race the writer.
 from __future__ import annotations
 
 import os
+import secrets
 import shutil
 import subprocess
 import threading
@@ -135,7 +136,7 @@ def make_clip(cfg, seconds: float) -> dict:
 
     out_dir = clips_dir(cfg.hls_dir)
     os.makedirs(out_dir, exist_ok=True)
-    name = f"{CLIP_PREFIX}{time.strftime('%Y%m%d-%H%M%S')}.mp4"
+    name = f"{CLIP_PREFIX}{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(4)}.mp4"      # nobody guesses it
     target = os.path.join(out_dir, name)
     listing = os.path.join(out_dir, ".concat.txt")
     with open(listing, "w", encoding="utf-8") as fh:

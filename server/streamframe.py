@@ -1782,7 +1782,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             else:
                 self._json({"error": "only on the headset itself"}, 403, head=head)
             return
-        if (path == "/gaze.csv" or path.startswith("/recordings")) and not self._may_control():
+        # a single clip stays open to whoever knows its name, which is whoever cut it
+        if (path in ("/gaze.csv", "/clips") or path.startswith("/recordings")) and not self._may_control():
             self._refuse_control(head)
             return
 
@@ -1860,7 +1861,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if path in ("/", "/index.html"):
             self._page(head)
             return
-        if path.endswith(".m3u8"):
+        if path == "/live.m3u8":
             target = os.path.join(self.cfg.hls_dir, "live.m3u8")
             for _ in range(100):                  # wait for a *parseable* playlist, not just a file
                 try:
@@ -1880,8 +1881,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if path.endswith(".ts"):
             self._serve_file(os.path.join(self.cfg.hls_dir, os.path.basename(path)), head)
             return
-        if head:
-            self.send_error(405, "HEAD not supported here")
+        if path != "/live.m3u8":
+            # Never the folder itself: the gaze file and clips lie in it, and the base class takes any
+            # spelling of a path, "/gaze%2Ecsv" too
+            self._json({"error": "not found"}, 404, head=head)
             return
         super().do_GET()
 
