@@ -73,8 +73,8 @@ class Quality:
         self.reason = ""
         self._wanted = 0            # what the shares above are shares of
         self._in_a_row: dict[str, int] = {}        # viewer -> bad reports since the last good one
-        self._arrived: dict[str, float] = {}       # viewer -> bits per second in the last report that said so
-        self._jerks: list[float] = []
+        self._regular: dict[str, tuple[float, bool]] = {}      # viewer -> (last regular report, nothing arrived)
+        self._jerks: dict[str, list[float]] = {}   # viewer -> when the picture froze though everything arrived
         self._forget_hiccups()
         self._steps: list[tuple[int, int]] = []
         self._start_steps()
@@ -98,6 +98,7 @@ class Quality:
             self._overloads = 0
             self._cut_at = self._raised_at = float("-inf")
             self._in_a_row.clear()
+            self._jerks.clear()
             self._forget_hiccups()
             self._start_steps()
 
@@ -129,33 +130,38 @@ class Quality:
                 return                               # nobody has that many screens
             self._seen[viewer] = (now, bad or aftermath)
             self._seen = {k: v for k, v in self._seen.items() if now - v[0] < FORGET_VIEWER}
+            for kept in (self._in_a_row, self._regular, self._jerks):
+                for gone in kept.keys() - self._seen.keys():
+                    del kept[gone]
+            # The page also sends a bare "it froze" beside its regular report of the same second. The regular one knows
+            # more and decides; when that one says nothing arrives, the picture died of an outage.
+            last, outage = self._regular.get(viewer, (float("-inf"), False))
+            if "kbps" in report:
+                self._regular[viewer] = (now, silent)
+            elif now - last > 2.5:
+                outage = False
+            elif not outage:
+                self._well_since = None
+                return
             if aftermath:
                 self._well_since = None
                 return
-            self._in_a_row = {k: v for k, v in self._in_a_row.items() if k in self._seen}
             lossy = self._number(report, "loss") > 0.1
-            self._arrived = {k: v for k, v in self._arrived.items() if k in self._seen}
-            # the page also sends a bare "it froze" beside its regular report: the same second, not one more
-            extra = viewer in self._arrived and not {"kbps", "loss", "queue_ms"} & report.keys()
-            if "kbps" in report:
-                self._arrived[viewer] = arrived
-            elif extra:
-                arrived = self._arrived[viewer]
-            weight = 0 if extra else 2 if lossy else 1
-            row = self._in_a_row[viewer] = self._in_a_row.get(viewer, 0) + weight if bad else 0
+            row = self._in_a_row[viewer] = self._in_a_row.get(viewer, 0) + (2 if lossy else 1) if bad else 0
             if bad:
                 self._well_since = None
                 # too much for the connection, or did the connection only stumble?
                 known = self._wall is not None and self._failures > 0      # where the limit is
                 beyond = self._factor >= 0.95 * self._wall[0] if known else self._factor > self._proven * 1.02
                 for_long = row >= LASTING
-                clean = ("kbps" in report or extra) and sending > 0 and self._number(report, "loss") <= 0.03
+                clean = "kbps" in report and sending > 0 and self._number(report, "loss") <= 0.03
                 if clean and arrived >= 0.9 * sending:
-                    self._jerks = [t for t in self._jerks if now - t < JERKS_IN] + ([] if extra else [now])
-                if clean and arrived >= 0.9 * sending and not for_long and len(self._jerks) < JERKS:
-                    return                           # all of it arrived, only not evenly: less would not help
+                    jerks = self._jerks[viewer] = [t for t in self._jerks.get(viewer, []) if now - t < JERKS_IN] \
+                        + ([now] if self._number(report, "freezes") > 0 else [])
+                    if not for_long and len(jerks) < JERKS:
+                        return                       # all of it arrived, only not evenly: less would not help
                 # next to nothing arrived: the Wi-Fi stood still, which says nothing about what it carries otherwise
-                stall = clean and arrived < 0.35 * sending
+                stall = clean and arrived < 0.35 * sending or (outage and "kbps" not in report)
                 if not beyond and row < 4:
                     share = 0.67                     # one bad second says little about the width of a link
                 risen = now - self._climbed_at < RELAPSE
@@ -167,7 +173,7 @@ class Quality:
                 carried = max(arrived / sending * self._factor, 1.1 * self._proven) if share < 0.67 else None
                 before = self._factor
                 if stall and lasting and self._wanted:
-                    share = min(1.0, max(CALM / self._wanted, 0.6 * arrived / sending * self._factor) / self._factor)
+                    share = min(1.0, max(CALM / self._wanted, 0.6 * arrived / max(1, sending) * self._factor) / self._factor)
                 self._cut(now, "weak connection", share if lasting else 0.67, lasting, relapse, carried, stall)
                 if self._factor < before:
                     self._explain(report, sending, before, lasting, stall)
@@ -266,6 +272,7 @@ class Quality:
                 # the viewer who needed this is gone; the next one starts fresh
                 self._seen.clear()
                 self._in_a_row.clear()
+                self._jerks.clear()
                 self._forget_hiccups()
                 self._factor, self._wall, self.reason = 1.0, None, ""
             share = min(self._factor, self._cpu)

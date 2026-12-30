@@ -466,3 +466,43 @@ def test_jerks_all_the_time_are_answered():
         sending = b.q.bitrate(10_000_000)
         b.q.report("a", {"kbps": 0.93 * sending / 1000, "freezes": second % 2}, sending=sending)
     assert b.q.bitrate(10_000_000) < 7_000_000
+
+
+def test_what_counts_as_a_jerk():
+    def told(viewers, reports, seconds):
+        b = Bench()
+        b.q.bitrate(10_000_000)
+        for second in range(max(seconds) + 1):
+            b.now += 1
+            for viewer in viewers:
+                b.q.report(viewer, reports if second in seconds else {"kbps": 10_000}, sending=10_000_000)
+        return b.q.bitrate(10_000_000)
+    assert told("a", {"queue_ms": 300, "kbps": 10_000}, (0, 1, 2, 8, 9, 10)) == 10_000_000      # two hiccups, late only
+    assert told("ab", {"freezes": 1, "kbps": 10_000}, (0, 9)) == 10_000_000                      # twice each, not four
+    assert told("a", {"freezes": 1, "kbps": 10_000}, (0, 3, 6, 9)) < 10_000_000
+
+
+def test_a_bare_report_never_decides_beside_a_regular_one():
+    for bare_first in (True, False):
+        b = Bench()
+        b.q.bitrate(16_000_000)
+        for second in range(20):
+            b.now += 1
+            sending = b.q.bitrate(16_000_000)
+            stalled = second > 8
+            reports = [{"freezes": int(stalled), "kbps": (0.05 if stalled else 1.0) * sending / 1000}]
+            if stalled:
+                reports.insert(0 if bare_first else 1, {"freezes": 1})
+            for report in reports:
+                b.q.report("a", report, sending=sending)
+        assert b.q._wall is None and quality.CALM * 0.99 <= b.q.bitrate(16_000_000) < 5_000_000
+
+
+def test_a_picture_that_died_in_an_outage_is_not_all_delivered():
+    b = Bench()
+    b.q.bitrate(16_000_000)
+    for second in range(12):
+        b.now += 1
+        b.q.report("a", {"kbps": 16_000 if second < 8 else 0}, sending=16_000_000)
+    b.q.report("a", {"freezes": 1}, sending=16_000_000)
+    assert b.q.bitrate(16_000_000) < 16_000_000 and b.q._wall is None
