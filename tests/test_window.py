@@ -131,10 +131,35 @@ def test_what_hurts_is_asked_for_twice_and_never_comes_first(world, ask, act):
 
 
 def test_enter_never_closes_a_game_or_removes_anything(world):
-    """Enter presses the first button of every screen there is."""
-    text = (ROOT / "scripts" / "window.py").read_text()
-    firsts = re.findall(r'"buttons": \[\[?"?([^",\]]+)"?, ?"?([^",\]]*)', text)
-    assert firsts and not {"remove", "steamvr", "off", "ask-remove", "ask-steamvr"} & {action for _, action in firsts}
+    """Enter presses the first button, on every screen there is."""
+    first = {}
+
+    def look(name, desk):
+        first[name] = actions(desk.view())[0]
+    for old in ("", "0.2.0", "0.3.0"):
+        world.old = old
+        look(f"welcome {old}", window.Desk(world.prefix, world.source))
+    for name, result in (("done", app.Installed(True, "", False)), ("done, restart", app.Installed(True, "", True)),
+                         ("error", app.Installed(False, "no", False))):
+        world.result = result
+        desk = window.Desk(world.prefix, world.source)
+        desk.press("install")
+        finished(desk)
+        look(name, desk)
+    for layer in (True, False):
+        world.layer = layer
+        look(f"on, layer {layer}", window.Desk(world.prefix))
+    for ask in ("ask-remove", "ask-steamvr"):
+        desk = window.Desk(world.prefix)
+        desk.press(ask)
+        look(ask, desk)
+    desk.press("back")
+    desk.press("off")
+    look("off", desk)
+    desk.press("ask-remove")
+    desk.press("remove")
+    look("gone", desk)
+    assert len(first) == 12 and set(first.values()) == {"install", "close", "back", "on"}, first
 
 
 def test_removing_that_fails_stays_and_says_so(world):
@@ -202,6 +227,22 @@ urllib.request.urlopen(back + "/view").read()
 urllib.request.urlopen(back + "/off", data=b"").read()
 """))
     assert window.run(window.Desk(world.prefix)) == 0 and world.did == ["off"]
+
+
+def test_closing_the_window_does_not_break_off_a_removal(world, tmp_path, monkeypatch):
+    def slowly(prefix):
+        time.sleep(1)
+        world.did.append("removed")
+        return ""
+    monkeypatch.setattr(app, "remove", slowly)
+    monkeypatch.setattr(window, "viewer", lambda: stand_in(tmp_path, """
+import http.client
+port, secret = re.search(r'127.0.0.1:(\\d+)/([^"]+)"', open(sys.argv[1]).read()).groups()
+urllib.request.urlopen(f"http://127.0.0.1:{port}/{secret}/ask-remove", data=b"").read()
+c = http.client.HTTPConnection("127.0.0.1", int(port)); c.request("POST", f"/{secret}/remove"); __import__("time").sleep(.3)
+"""))
+    window.run(window.Desk(world.prefix))
+    assert world.did == ["removed"]
 
 
 @pytest.mark.parametrize("body", ["sys.exit(1)", "open('/nonexistent')"])

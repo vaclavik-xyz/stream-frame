@@ -1,4 +1,4 @@
-// The window of the installer and of the icon. It only draws: what to show comes from scripts/app.py, which it asks
+// The window of the installer and of the icon. It only draws: what to show comes from scripts/window.py, which it asks
 // over loopback, and what is pressed goes back there. Nothing but QtQuick, which every Plasma desktop has.
 import QtQuick
 import QtQuick.Window
@@ -165,9 +165,13 @@ Window {
             width: parent.width; height: parent.height - buttons.height - 24
             contentHeight: Math.max(height, words.height); interactive: contentHeight > height; clip: interactive
             boundsBehavior: Flickable.StopAtBounds
+            Rectangle {              // says that there is more
+                visible: room.interactive; z: 1; x: room.width - 4; width: 4; radius: 2; color: win.line
+                height: Math.max(24, room.height * room.height / room.contentHeight); y: room.contentY + room.contentY * room.height / room.contentHeight
+            }
             Column {
                 id: words
-                width: parent.width; spacing: 14
+                width: room.width - (room.contentHeight > room.height ? 16 : 0); spacing: 14
                 y: Math.max(0, (room.height - height) / 2)
                 Text { width: parent.width; wrapMode: Text.WordWrap; text: win.view.title || ""; color: win.text; font.pixelSize: 31; font.weight: Font.DemiBold; lineHeight: 1.08 }
                 Text { width: parent.width; wrapMode: Text.WordWrap; visible: text !== ""; text: win.view.text || ""; color: win.muted; font.pixelSize: 17; lineHeight: 1.2; textFormat: Text.PlainText }
@@ -180,7 +184,7 @@ Window {
                 Rectangle {
                     visible: !!win.view.notice
                     width: parent.width; height: notice.implicitHeight + 28; radius: 12; color: "transparent"; border.width: 1; border.color: win.view.screen === "error" ? "#6B3A3A" : win.line
-                    Text { id: notice; x: 16; y: 14; width: parent.width - 32; wrapMode: Text.Wrap; textFormat: Text.PlainText; text: win.view.notice || ""; color: win.view.screen === "error" ? win.warm : win.text; font.pixelSize: 15; lineHeight: 1.18; maximumLineCount: 9; elide: Text.ElideRight }
+                    Text { id: notice; x: 16; y: 14; width: parent.width - 32; wrapMode: Text.Wrap; textFormat: Text.PlainText; text: win.view.notice || ""; color: win.view.screen === "error" ? win.warm : win.text; font.pixelSize: 15; lineHeight: 1.18 }
                 }
             }
         }

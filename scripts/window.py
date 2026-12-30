@@ -186,7 +186,7 @@ class Desk:
 
 
 class _Server(http.server.ThreadingHTTPServer):
-    daemon_threads = True
+    daemon_threads = False               # closing it waits for what was pressed last: half a removal is worse than none
 
     def server_bind(self) -> None:
         # the base class looks up this machine's full name, which takes 35 s where nobody knows it
@@ -238,9 +238,11 @@ def run(desk: Desk) -> int | None:
         while not seen.wait(.1):
             if window.poll() is not None or time.monotonic() > end:
                 window.kill()
+                server.shutdown()
                 return None
         window.wait()
     if desk.worker is not None:
         desk.worker.join()                                                   # closed or crashed: what was begun is finished
     server.shutdown()
+    server.server_close()
     return desk.code if desk.source or desk.screen == "gone" else 0
