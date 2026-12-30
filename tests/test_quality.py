@@ -519,3 +519,14 @@ def test_a_freeze_told_beside_a_report_that_does_not_know_is_not_lost():
                 b.q.report("a", report, sending=rates[-1])
             rates.append(b.q.bitrate(16_000_000))
         assert rates[-1] < 4_000_000 and rates == sorted(rates, reverse=True)
+
+
+def test_a_freeze_of_our_own_restart_stays_forgiven():
+    """The server takes the freeze out of such a report, which leaves an empty one."""
+    b = Bench()
+    b.q.bitrate(16_000_000)
+    for _ in range(10):
+        b.now += 1
+        b.q.report("a", {"kbps": 8000, "freezes": 0}, sending=16_000_000)
+        b.q.report("a", {}, sending=16_000_000)
+    assert b.q.bitrate(16_000_000) == 16_000_000

@@ -147,7 +147,8 @@ class Quality:
             elif now - last > 2.5:
                 outage = False
             elif not outage:
-                self._froze[viewer], self._well_since = now, None
+                if bad:                              # not when it is our own restart, forgiven by the server
+                    self._froze[viewer], self._well_since = now, None
                 return
             if aftermath:
                 self._well_since = None
