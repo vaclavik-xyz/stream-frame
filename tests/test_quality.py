@@ -276,3 +276,29 @@ def test_every_overload_takes_a_step():
     for expected in ((1080, 60), (720, 60), (720, 30), (720, 30)):
         assert b.q.step(16_000_000, STEPS) == expected
         b.q.too_slow()
+
+
+def overruns(link, seconds):
+    link.trouble = 0
+    link.run(seconds)
+    return link.trouble
+
+
+def test_a_link_that_gets_a_little_weaker_is_noticed():
+    """What went well for minutes was taken for proven for good, and the trouble at it for a hiccup, every time."""
+    for weaker in (15_000_000, 12_800_000, 11_500_000):
+        link = Link(50_000_000)
+        link.run(60)
+        link.capacity = weaker
+        assert overruns(link, 600) <= 40, weaker
+
+
+def test_a_higher_wish_is_not_proven_by_the_lower_one():
+    link = Link(12_000_000, wanted=4_000_000)
+    link.run(60)
+    link.wanted = 16_000_000
+    assert overruns(link, 600) <= 40
+
+
+def test_just_below_the_wish_is_tried_less_and_less_often_too():
+    assert overruns(Link(15_400_000), 900) <= 40

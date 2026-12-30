@@ -22,6 +22,7 @@ STEP_UP = 5.0                      # seconds of good reports before each raise
 # Seconds before going past a level that failed. The first time it may have been a dropout; a link that fails
 # there again and again is that wide, and every try costs the viewer a freeze.
 RETRY_WALL = (15.0, 45.0, 90.0, 180.0, 300.0)
+SETTLED = 30.0                     # seconds everything has to go well before old trouble is forgotten
 AGAIN = 120.0                      # trouble this long after such a try still belongs to the same weak link
 PROVEN = 5.0                       # seconds without trouble that prove a bitrate. Too much for a link shows within
                                    # three; trouble at a proven one is a hiccup until it lasts
@@ -31,7 +32,7 @@ PROVEN = 5.0                       # seconds without trouble that prove a bitrat
 CALM = 2_500_000
 LASTING = 5                        # bad reports in a row from one viewer, lost packets count twice. The page's
                                    # round trip time is measured every 2.5 s only, so one hiccup fills three
-RELAPSE = 10.0                     # trouble this soon after a hiccup was forgiven: it was no hiccup
+RELAPSE = 6.0                      # trouble this soon after the bitrate went up: perhaps that was the reason
 
 LEAVE, ENTER = 0.05, 0.075         # bits per pixel: below the first a size falls apart, the second is plenty
 HELD = 10.0                        # seconds a higher step has to be affordable before it is taken
@@ -75,7 +76,8 @@ class Quality:
 
     def _forget_hiccups(self) -> None:
         self._before: float | None = None          # the share before a hiccup, to go back to
-        self._forgiven_at = float("-inf")
+        self._climbed_at = self._forgiven_at = float("-inf")      # when it last went up; up again after a hiccup
+        self._relapses = 0
         self._proven = 0.0                         # the highest share that went well for a while
         self._well_since: float | None = None
 
@@ -129,19 +131,25 @@ class Quality:
                 for_long = row >= LASTING
                 if not beyond and row < 4:
                     share = 0.67                     # one bad second says little about the width of a link
-                lasting = for_long or (beyond and (known or lossy or now - self._forgiven_at < RELAPSE))
+                risen = now - self._climbed_at < RELAPSE
+                relapse = now - self._forgiven_at < RELAPSE or (risen and not known)
+                # a proven bitrate gets the benefit of the doubt twice: links do get weaker
+                lasting = for_long or (beyond and (known or lossy or risen)) or (relapse and self._relapses > 0)
                 carried = max(arrived / sending * self._factor, 0.0 if for_long else 1.1 * self._proven) \
                     if share < 0.67 else None
-                self._cut(now, "weak connection", share if lasting else 0.67, lasting, carried)
+                self._cut(now, "weak connection", share if lasting else 0.67, lasting, relapse, carried)
             elif not any(b for _, b in self._seen.values()):
                 if self._well_since is None:
                     self._well_since = now
-                elif now - max(self._well_since, self._raised_at) >= PROVEN:
+                held = now - max(self._well_since, self._raised_at)
+                if held >= PROVEN:
                     self._proven = max(self._proven, self._factor)
                     if self._wall and self._proven > 1.1 * self._wall[0]:
                         self._failures = 0           # it does carry more; the wall was a bad moment
                 if self._factor < 1.0:
                     self._raise(now)
+                elif held >= SETTLED:
+                    self._wall, self._failures = None, 0
 
     def too_slow(self) -> None:
         """The encoder itself cannot keep up. Stays until the stream stops: nothing says it got better."""
@@ -149,7 +157,8 @@ class Quality:
             self._cpu = max(0.45, self._cpu * 0.67)
             self._overloads += 1
 
-    def _cut(self, now: float, reason: str, share: float, lasting: bool, carried: float | None) -> None:
+    def _cut(self, now: float, reason: str, share: float, lasting: bool, relapse: bool,
+             carried: float | None) -> None:
         if now - self._cut_at < HOLD and not (lasting and self._before is not None):
             return                                   # unless it was taken for a hiccup and is none
         lowest = self._low if lasting or not self._wanted else max(self._low, min(1.0, CALM / self._wanted))
@@ -171,35 +180,38 @@ class Quality:
                 if again:
                     self._peak = level
                 self._wall = (level, now)
-            self._before, self._proven = None, min(self._proven, factor)
-        elif self._before is None:
-            self._before = self._factor
+            self._before, self._proven, self._relapses = None, min(self._proven, factor), 0
+        else:
+            self._relapses = self._relapses + 1 if relapse else 0
+            if self._before is None:
+                self._before = self._factor
         self._factor, self._cut_at, self._raised_at, self.reason = factor, now, now, reason
 
     def _raise(self, now: float) -> None:
         if now - self._raised_at < STEP_UP:
             return
         if self._before is not None:                 # it passed by itself, so the bitrate was not the reason
-            target, self._before, self._forgiven_at = max(self._factor, 0.95 * self._before), None, now
-            self._factor, self._raised_at = target, now
+            target, self._before = max(self._factor, 0.95 * self._before), None
+            self._factor, self._raised_at, self._climbed_at, self._forgiven_at = target, now, now, now
             return
         far_below = self._wall is not None and self._factor < 0.4 * self._peak \
             and not 0.7 < self._factor / self._wall[0] < 1.2           # gently where it failed
         target = min(1.0, self._factor * (1.35 if far_below else 1.15))
         if self._wall and target >= self._wall[0] * 0.95 and now - self._wall[1] < RETRY_WALL[self._failures]:
             return
-        self._factor, self._raised_at = target, now
+        self._factor, self._raised_at, self._climbed_at = target, now, now
         if target >= 1.0:
-            self.reason, self._wall = "", None
+            self.reason = ""
 
     def bitrate(self, wanted: int) -> int:
         """Bits per second to use when the viewer asked for `wanted`."""
         with self._lock:
             now, self._low = self._clock(), min(1.0, FLOOR / wanted)
-            if self._wanted and wanted != self._wanted and self._factor < 1.0:
+            if self._wanted and wanted != self._wanted:
                 # the connection has not changed because somebody asked for something else
                 rescale = self._wanted / wanted
-                self._factor = max(self._low, min(1.0, self._factor * rescale))
+                if self._factor < 1.0:
+                    self._factor = max(self._low, min(1.0, self._factor * rescale))
                 self._wall = self._wall and (self._wall[0] * rescale, self._wall[1])
                 self._before = self._before and min(1.0, self._before * rescale)
                 self._peak *= rescale
