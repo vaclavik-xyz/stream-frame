@@ -170,7 +170,7 @@ of about one `hls_time`, and labelled `source: "segment"` so nobody mistakes it 
   sfpose, so nothing rests with the other layouts.
 * **Wake from RTSP.** MediaMTX `runOnDemand` pings `/wake` (unauthenticated, unlike `/status`) when a
   player connects to `rtsp://…/vr`, so a Deck with no browser open still gets a stream in a couple of
-  seconds, token or no token.
+  seconds, token or no token. Not while the stream rests, see above.
 * **Recovery hooks.** A compositor restart replaces the ring inode: whoever reads the ring notices and
   reopens it, or starts over if the size changed. A muxer that dies ends the session and both processes
   start again. If it died of its sound input, the picture goes on without it; the source is tried

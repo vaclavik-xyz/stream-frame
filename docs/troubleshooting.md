@@ -168,8 +168,7 @@ and labelled `source: "segment"`.
 ## No recordings appear
 
 `/status` → `record.enabled` false means `--record` was not passed. If it is true but `record.files` stays
-at 0, nothing is being encoded (`encoder: false`) — the daemon only encodes on demand, so open the page or
-`curl /wake`. A folder that is not writable only loses the recording: the `segment` branch is
+at 0, nothing is being encoded (`encoder: false`) — the daemon only encodes on demand, so open the page. A folder that is not writable only loses the recording: the `segment` branch is
 `onfail=ignore`, the live stream continues, and the reason is in `/tmp/streamframe-ffmpeg.log`.
 
 ## The gaze reticle never appears
@@ -272,3 +271,15 @@ python3 -c 'import json,os;d=json.load(open(os.path.expanduser("~/.local/share/v
 
 Fix the path (or rebuild into it), then `systemctl --user restart steamvr.service` — the compositor only
 reads the layer list at startup, so an edit while it runs changes nothing.
+
+## A player on its own gets no picture, and the headset lies on the table
+
+Ten minutes after the headset came off, the stream rests (`"resting": true` in `/status`). Players that connect
+by themselves, over RTSP or with `/wake`, do not end that, or a forgotten one would keep the headset busy all
+night. Put the headset on, open the page, or ask as a person:
+
+```bash
+curl 'http://<host>:8101/status?watching=1&person=1'
+```
+
+`--unworn 0` turns the rest off.
