@@ -182,6 +182,10 @@
   #panel .toggle { display:flex; align-items:center; justify-content:space-between; gap:12px;
     padding:10px 0; border-top:1px solid rgba(255,255,255,.05); }
   #panel .toggle span { color:#c9ccd5; font-size:12px; }
+  #panel .limits { margin:0 0 14px; }
+  #panel .limits summary { color:var(--dim); font-size:12px; padding:8px 0; cursor:pointer; }
+  #panel .limits summary:hover { color:var(--fg); }
+  #panel .limits[open] summary { margin-bottom:8px; }
   #panel .switch { position:relative; width:38px; height:22px; flex:0 0 auto; }
   #panel .switch input { position:absolute; inset:0; opacity:0; margin:0; cursor:pointer; }
   #panel .switch i { position:absolute; inset:0; border-radius:999px; background:rgba(255,255,255,.13);
@@ -1229,12 +1233,31 @@
     if (!may) panelBody.appendChild(pairSection());
 
     panelBody.appendChild(section("Picture"));
-    panelBody.appendChild(slider("bitrate", "bitrate", Math.round(lim.bitrate.min / 1048576),
+    // Automatic is what nobody has to think about: the controls below are only the most it may use, so they
+    // stay folded away. Without it they are the picture, and they are in view.
+    const auto = toggle("adapt", "automatic — follows the connection by itself", s.adapt);
+    panelBody.appendChild(auto);
+    const limits = document.createElement("details");
+    limits.className = "limits";
+    const limitsHead = document.createElement("summary");
+    limits.appendChild(limitsHead);
+    limits.appendChild(slider("bitrate", "bitrate", Math.round(lim.bitrate.min / 1048576),
       Math.round(lim.bitrate.max / 1048576), 1, mbits(s.bitrate), (v) => v + " Mbit/s"));
     const fpsList = [30, 40, 60, 72, 90];
     if (!fpsList.includes(s.fps)) fpsList.push(s.fps);
-    panelBody.appendChild(choice("fps", "frame rate", fpsList.sort((a, b) => a - b), s.fps));
-    if (s.height) panelBody.appendChild(choice("height", "lines — 1080 is sharper and wants 12 Mbit/s or more", lim.height.values, s.height));
+    limits.appendChild(choice("fps", "frame rate", fpsList.sort((a, b) => a - b), s.fps));
+    if (s.height) limits.appendChild(choice("height", "lines — 1080 is sharper and wants 12 Mbit/s or more", lim.height.values, s.height));
+    panelBody.appendChild(limits);
+    const limit = (name) => limits.querySelector('[data-name="' + name + '"]');
+    const sayLimits = () => {
+      const on = auto.querySelector("input").checked;
+      limitsHead.textContent = (on ? "at most " : "always ") + (limit("height") ? limit("height").value + "p · " : "") +
+        limit("fps").value + " fps · " + limit("bitrate").value + " Mbit/s";
+    };
+    auto.querySelector("input").addEventListener("change", (e) => { limits.open = !e.target.checked; sayLimits(); });
+    limits.addEventListener("input", sayLimits);
+    limits.open = !s.adapt;
+    sayLimits();
     panelBody.appendChild(choice("layout", "layout", data.layouts, s.layout));
 
     // these need the real lens, which only SteamVR can describe; without it they would do nothing
@@ -1255,7 +1278,6 @@
       1, s.threads, (v) => (Number(v) === 0 ? "auto" : v)));
     panelBody.appendChild(slider("nice", "priority — higher is kinder to the game",
       lim.nice.min, lim.nice.max, 1, s.nice, (v) => v));
-    panelBody.appendChild(toggle("adapt", "lower the quality while a connection is weak", s.adapt));
 
     panelBody.appendChild(section("Recording"));
     panelBody.appendChild(toggle("record", "record to disk", s.record));
@@ -1469,13 +1491,14 @@
 
   // While the settings panel is open the same d-pad walks its fields instead of the toolbar:
   // a panel you can open with Y but cannot touch is worse than no shortcut at all.
-  const shown = (el) => !el.disabled && el.offsetParent !== null;
+  const shown = (el) => !el.disabled && el.offsetParent !== null
+    && (el.tagName === "SUMMARY" || !el.closest("details:not([open])"));       // folded away still has a parent
   const barButtons = () => Array.from(document.querySelectorAll("#bar button")).filter(shown);
   const padList = () => document.getElementById("qrbox").classList.contains("on")
     ? Array.from(document.querySelectorAll("#qrbox button")).filter(shown)
     : panel.classList.contains("on")
     ? Array.from(document.querySelectorAll(
-        "#panel-body input, #panel-body select, #panel-body button, #panel-apply, #panel-close"))
+        "#panel-body input, #panel-body select, #panel-body summary, #panel-body button, #panel-apply, #panel-close"))
         .filter(shown)
     : barButtons();
   function padPaint() {

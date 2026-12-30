@@ -1374,6 +1374,26 @@ def test_adapt_off_means_off():
     assert enc.target_bitrate() == vs.mem_suffix("10M")
 
 
+def test_a_weak_connection_starts_the_encoder_over_with_a_smaller_picture():
+    enc = encoder(vs.Config(bitrate="16M", height=1080, fps=60))
+    assert not enc._step_is_due()
+    enc.quality.report("a", {"loss": 0.8, "kbps": 3000}, sending=16_000_000)
+    assert enc._step_is_due()
+    enc.height, enc.fps = enc.target_step()                # what the next session does first
+    assert (enc.height, enc.fps) == (720, 30) and not enc._step_is_due()
+    cmd = enc.hw_cmd("sfenc", 1.0, 5000)
+    assert cmd[cmd.index("--size") + 1] == "1280x720" and cmd[cmd.index("--fps") + 1] == "30"
+    cmd = enc.video_cmd(1344, 1344, 1.0, 5000)
+    assert "720" in cmd[cmd.index("-vf") + 1] and "1080" not in cmd[cmd.index("-vf") + 1]
+    assert cmd[cmd.index("-framerate") + 1] == "30" and enc.status()["height"] == 720
+
+
+def test_the_size_is_a_fixed_one_without_adapt():
+    enc = encoder(vs.Config(bitrate="16M", height=1080, fps=60, adapt=False))
+    enc.quality.report("a", {"loss": 0.8, "kbps": 3000}, sending=16_000_000)
+    assert enc.target_step() == (1080, 60) and not enc._step_is_due()
+
+
 # --------------------------------------------------------------- hardware encoder
 
 

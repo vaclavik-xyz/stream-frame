@@ -106,3 +106,126 @@ def test_a_good_connection_does_not_undo_what_the_processor_needed():
     assert b.q.bitrate(10_000_000) == 4_500_000
     b.q.reset()
     assert b.q.bitrate(10_000_000) == 10_000_000
+
+
+# --------------------------------------------------------------- the size of the picture follows too
+
+STEPS = quality.ladder(1080, 60)
+
+
+class Link:
+    """A connection that carries `capacity`, seen the way the page reports it: once a second, with a round trip
+    time that is measured only every third."""
+
+    def __init__(self, capacity, wanted=16_000_000, steps=STEPS, hiccup_every=0):
+        self.now, self.capacity, self.wanted, self.steps, self.hiccup_every = 100.0, capacity, wanted, steps, hiccup_every
+        self.q = quality.Quality(lambda: self.now)
+        self.step, self.changes, self.log = steps[0], 0, []
+
+    def run(self, seconds):
+        for second in range(int(seconds)):
+            self.now += 1
+            rate = self.q.bitrate(self.wanted)
+            hiccup = self.hiccup_every and second % self.hiccup_every < 3
+            if rate > self.capacity * 1.5:
+                report = {"loss": 1 - self.capacity / rate, "kbps": self.capacity / 1000}
+            elif rate > self.capacity:
+                report = {"queue_ms": 400}
+            else:
+                report = {"queue_ms": 300} if hiccup else GOOD
+            self.q.report("a", report, sending=rate)
+            step = self.q.step(self.wanted, self.steps)
+            self.changes += step != self.step
+            self.step = step
+            self.log.append((step, self.q.bitrate(self.wanted)))
+        return self.step
+
+
+def test_the_ladder_starts_with_what_was_asked_for():
+    assert quality.ladder(1080, 60) == [(1080, 60), (720, 60), (720, 30)]
+    assert quality.ladder(720, 60) == [(720, 60), (720, 30)]
+    assert quality.ladder(1080, 60, resizes=False) == [(1080, 60), (1080, 30)]
+    assert quality.ladder(720, 24) == [(720, 24)]
+
+
+def test_a_weak_link_gets_a_small_picture_within_seconds_and_keeps_it():
+    """December 2026, a busy 2.4 GHz channel: it carried 3.3 Mbit/s and got 1080p60 at 1.5, a mosaic."""
+    link = Link(3_300_000)
+    assert link.run(15) == (720, 30)
+    link.run(600)
+    assert link.step == (720, 30) and link.changes <= 2
+    settled = [rate for _, rate in link.log[60:]]
+    assert sum(settled) / len(settled) > 2_300_000
+
+
+def test_hiccups_of_the_wifi_are_not_answered_with_ever_less():
+    link = Link(50_000_000, hiccup_every=12)
+    link.run(600)
+    assert min(rate for _, rate in link.log) >= quality.CALM * 0.99
+
+
+def test_a_link_that_is_good_enough_keeps_the_large_picture_through_hiccups():
+    """Each cut was given back at 15 % a time, slower than the next hiccup came: 11 Mbit/s ended at 720p30."""
+    for capacity, wanted in ((11_000_000, 10_000_000), (50_000_000, 16_000_000)):
+        link = Link(capacity, wanted=wanted, hiccup_every=30)
+        assert link.run(600) == (1080, 60) and link.changes == 0
+        rates = [rate for _, rate in link.log]
+        assert sum(rates) / len(rates) > 0.75 * wanted
+
+
+def test_a_queue_that_stays_does_go_below_what_a_hiccup_may():
+    link = Link(1_600_000)
+    link.run(60)
+    assert min(rate for _, rate in link.log) < 1_600_000 and link.step == (720, 30)
+
+
+def test_a_good_link_is_left_alone():
+    link = Link(50_000_000)
+    assert link.run(600) == (1080, 60) and link.changes == 0
+
+
+def test_the_large_picture_comes_back_with_the_signal():
+    link = Link(3_000_000)
+    link.run(60)
+    link.capacity = 50_000_000
+    assert link.run(180) == (1080, 60)
+
+
+def test_a_link_between_two_sizes_does_not_blink_all_the_time():
+    for capacity in (3_500_000, 4_500_000, 6_000_000, 8_000_000, 9_500_000, 11_000_000):
+        link = Link(capacity, hiccup_every=40)
+        link.run(1200)
+        assert link.changes <= 12, (capacity, link.changes)
+
+
+def test_who_wants_a_large_picture_from_a_low_bitrate_gets_it():
+    link = Link(50_000_000, wanted=4_000_000)
+    assert link.run(60) == (1080, 60)
+    link = Link(50_000_000, wanted=1_100_000, steps=quality.ladder(720, 60))
+    assert link.run(60) == (720, 60)
+
+
+def test_another_wish_does_not_change_what_the_connection_takes():
+    """16M cut to 1M, then somebody chose 4M: the share stayed, which was far below the floor of the new wish and
+    took most of a minute to climb back to it."""
+    b = Bench()
+    b.q.bitrate(16_000_000)
+    for _ in range(3):
+        b.now += 5
+        b.q.report("a", BAD)
+    before = b.q.bitrate(16_000_000)
+    assert before < 5_000_000
+    assert abs(b.q.bitrate(8_000_000) - before) < 10
+    assert abs(b.q.bitrate(16_000_000) - before) < 20
+
+
+def test_a_busy_processor_gets_a_lighter_picture_and_keeps_it():
+    b, steps = Bench(), quality.ladder(720, 60)
+    assert b.q.step(4_000_000, steps) == (720, 60)
+    b.q.too_slow()
+    for _ in range(300):
+        b.now += 1
+        b.q.report("a", GOOD)
+        assert b.q.step(4_000_000, steps) == (720, 30)
+    b.q.reset()
+    assert b.q.step(4_000_000, steps) == (720, 60)
