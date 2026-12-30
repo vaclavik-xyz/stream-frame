@@ -16,7 +16,7 @@ import pytest
 PACKAGE = os.environ.get("PACKAGE", "")
 pytestmark = pytest.mark.skipif(not PACKAGE, reason="set PACKAGE to an archive from scripts/package.sh")
 TOOLS = ("bash sh env python3 install sed grep head cut mkdir mktemp rm cat uname id dirname awk hostname chmod "
-         "readlink basename tr sha256sum tar gzip cp rmdir ls").split()
+         "readlink basename tr sha256sum tar gzip cp rmdir ls cmp").split()
 
 
 @pytest.fixture()
@@ -70,7 +70,12 @@ def test_installing_again_is_an_update(machine):
     install, home, _, _ = machine
     assert install().returncode == 0
     (home / "stream-frame" / "server" / "streamframe.py").write_text("old")
+    layer = home / "stream-frame" / "layer" / "libvrcap.so"
+    before = layer.stat().st_ino
     assert install().returncode == 0
+    assert layer.stat().st_ino == before                  # the very file SteamVR has loaded, so no restart for nothing
+    layer.write_bytes(b"older")
+    assert install().returncode == 0 and layer.read_bytes() != b"older"
     assert len((home / "stream-frame" / "server" / "streamframe.py").read_text()) > 1000
 
 

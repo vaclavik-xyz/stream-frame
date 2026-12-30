@@ -76,7 +76,10 @@ fi
 
 say "installing to $PREFIX"
 run install -d "$PREFIX/bin" "$PREFIX/layer" "$PREFIX/config" "$PREFIX/server/web"
-run install -m 755 "$REPO/build/libvrcap.so"      "$PREFIX/layer/libvrcap.so"
+# The same layer again stays the same file: a compositor that has it loaded can then be seen to have the right one
+# (scripts/app.py), and nobody is asked to restart SteamVR for nothing
+cmp -s "$REPO/build/libvrcap.so" "$PREFIX/layer/libvrcap.so" ||
+  run install -m 755 "$REPO/build/libvrcap.so"    "$PREFIX/layer/libvrcap.so"
 for tool in sfenc sfpose sfcode; do
   if [[ $DRY -eq 1 || -f "$REPO/build/$tool" ]]; then
     run install -m 755 "$REPO/build/$tool"        "$PREFIX/bin/$tool"

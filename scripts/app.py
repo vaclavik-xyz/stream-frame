@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -121,10 +121,31 @@ def port() -> int:
         return 8101
 
 
+def token() -> str:
+    """The token the running service wants, "" when it wants none. It is this user's own process."""
+    try:
+        process = Path("/proc") / systemctl("show", "-p", "MainPID", "--value", "streamframe.service").stdout.strip()
+        words = (process / "cmdline").read_bytes().decode(errors="replace").split("\0")
+        for i, word in enumerate(words):
+            if word == "--token":
+                return words[i + 1]
+            if word.startswith("--token="):
+                return word.partition("=")[2]
+        for line in (process / "environ").read_bytes().decode(errors="replace").split("\0"):
+            if line.startswith(("STREAMFRAME_TOKEN=", "VRSTREAM_TOKEN=")):
+                return line.partition("=")[2]
+    except (OSError, IndexError):
+        pass
+    return ""
+
+
 def fetch(path: str) -> dict:
     """An answer of the running service, {} without one. Asking wakes nothing."""
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port()}{path}", timeout=3) as answer:
+        request = urllib.request.Request(f"http://127.0.0.1:{port()}{path}")
+        if path != "/healthz" and (secret := token()):
+            request.add_header("Authorization", f"Bearer {secret}")
+        with urllib.request.urlopen(request, timeout=3) as answer:
             return json.load(answer)
     except (OSError, ValueError):
         return {}
@@ -144,7 +165,13 @@ def addresses() -> list[str]:
     order = {"lan": 0, "hotspot": 1, "tailnet": 2}
     found = sorted((a for a in fetch("/api/route").get("addresses", []) if a.get("kind") in order and ":" not in a["address"]),
                    key=lambda a: order[a["kind"]])
-    return [f"http://{a['address']}:{port()}/" for a in found]
+    return [f"http://{a['address']}:{port()}/{key()}" for a in found]
+
+
+def key() -> str:
+    """What the address needs at its end when the page is protected."""
+    secret = token()
+    return "?token=" + urllib.parse.quote(secret, safe="") if secret else ""
 
 
 def layer_in_use(prefix: Path) -> bool | None:
@@ -176,13 +203,14 @@ def version(folder: Path) -> str:
 
 def show_address(ui: Windows, first: str = "") -> None:
     where = addresses()
-    name = f"http://{socket.gethostname().split('.')[0]}.local:{port()}/"
+    name = f"http://{socket.gethostname().split('.')[0]}.local:{port()}/{key()}"
     if not where:
         ui.tell(first + f"This headset has no network right now. Once it has one, open {name} on another device.")
         return
     ui.tell(first + "Open this address on a TV, phone or computer in the same network:\n\n"
             + where[0] + f"\n\nOr by name: {name}\n\nThe next window has it as a code for the camera of a phone.")
-    ui.picture(qrpng.png(where[0]), f"Scan to watch: {where[0]}")
+    with contextlib.suppress(ValueError):                 # a token can be longer than a code holds
+        ui.picture(qrpng.png(where[0]), "Scan to watch")
 
 
 def restart_steamvr(ui: Windows) -> None:
@@ -205,7 +233,7 @@ def setup(ui: Windows, source: Path, prefix: Path) -> int:
         return 1
     before, was = layer_in_use(prefix), _bytes(prefix / LAYER)
     with ui.busy("Installing. This takes about a minute."):
-        done = subprocess.run(["bash", str(source / "scripts" / "install.sh"), "--prefix", str(prefix)],
+        done = subprocess.run(["bash", str(source / "scripts" / "install.sh"), "--prefix", str(prefix), "--port", str(port())],
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         with contextlib.suppress(OSError):
             (prefix / "install.log").write_text(done.stdout)
@@ -247,6 +275,8 @@ def state() -> tuple[bool, str]:
         return True, "It is on and rests, because nobody wears the headset."
     if watching:
         return True, f"It is on, and {watching} {'screen is' if watching == 1 else 'screens are'} watching."
+    if status.get("encoder"):        # over HLS nobody can be counted, and the last viewer may just have left
+        return True, "It is on, and the picture is being sent."
     return True, "It is on. Nobody is watching right now, so it does nothing."
 
 
