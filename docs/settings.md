@@ -17,7 +17,7 @@ and it is built so that a mistake costs a second of picture, never a dead stream
 | `mic` | on / off, never remembered | encoder |
 | `threads` | 0 – 8 (0 = whatever x264 picks; the video chip ignores it) | encoder |
 | `nice` | 0 – 19 | encoder |
-| `adapt` | on / off | encoder |
+| `adapt` | on / off: automatic picture; `bitrate`, `height` and `fps` are then the most it may use | encoder |
 | `record` | on / off | encoder |
 | `record_time` | 30 – 3600 s | encoder |
 | `gaze` | on / off | the eye reader only |

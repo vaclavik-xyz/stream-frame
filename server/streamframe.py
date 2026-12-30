@@ -304,7 +304,7 @@ class Config:
         except ValueError:
             return 100.0, 90.0
 
-    def filter_chain(self, width: int = 0) -> str | None:
+    def filter_chain(self, width: int = 0, height: int = 0) -> str | None:
         if self.vf:
             return self.vf
         if self.layout not in LAYOUTS:
@@ -315,7 +315,8 @@ class Config:
             return None
         # even widths keep the two eyes the same size for ffmpeg's crop
         eye = max(1, (width or 1440) // 2) & ~1
-        return chain.format(eye=eye, h=self.height, w=self.height * 16 // 9)
+        lines = height or self.height
+        return chain.format(eye=eye, h=lines, w=lines * 16 // 9)
 
 
 # ----------------------------------------------------------------------------- ring buffer
@@ -513,7 +514,7 @@ class Encoder:
         self._heard: tuple = (None, None)     # sound source and microphone of the running session
         self._heard_next: tuple | None = None
         self._encoder_name = ""
-        self.quality = quality.Quality()
+        self.quality = quality.Quality(say=log)
         want = cfg.want
         if want == "auto":
             # a ring somewhere else belongs to a test or to another machine's setup: leave the real layer alone
@@ -524,6 +525,7 @@ class Encoder:
         self.lens = False                     # whether the running encoder sees through the real lens
         self.request = capture_request.CaptureRequest(want) if want else None
         self.live_bitrate = 0                 # what the running encoder was told, bits per second
+        self.height, self.fps = cfg.height, cfg.fps       # what it sends; the settings are the most it may
         self._restarted_at = 0.0
         self._over = threading.Event()        # set while no session is running
         self._over.set()
@@ -620,15 +622,15 @@ class Encoder:
                "-progress", self._progress_path()]
         if device:
             # SteamVR's own v4l2loopback node: already flat, already composed, no layer involved
-            cmd += ["-f", "v4l2", "-framerate", str(cfg.fps), "-i", device]
+            cmd += ["-f", "v4l2", "-framerate", str(self.fps), "-i", device]
         else:
             # -framerate only names the nominal rate for rate control. The time of each frame is taken
             # from the clock (see wall_clock_filter): numbering frames 1/60 s apart made the video run
             # slow whenever fewer than 60 arrived, the browser delayed everything to keep the sound in
             # sync, and the delay grew for as long as somebody watched.
             cmd += ["-probesize", "32", "-analyzeduration", "0", "-f", "rawvideo", "-pix_fmt", "bgra",
-                    "-s", f"{width}x{height}", "-framerate", str(cfg.fps), "-i", "-"]
-        vf = ",".join(filter(None, [wall_clock_filter(epoch), cfg.filter_chain(width)]))
+                    "-s", f"{width}x{height}", "-framerate", str(self.fps), "-i", "-"]
+        vf = ",".join(filter(None, [wall_clock_filter(epoch), cfg.filter_chain(width, self.height)]))
         cmd += ["-vf", vf, "-fps_mode", "passthrough"]
         if cfg.threads:
             cmd += ["-threads", str(cfg.threads)]
@@ -637,7 +639,7 @@ class Encoder:
                 "-maxrate", str(rate), "-bufsize", str(rate * 2),
                 # keyframes by the clock, not by count: while the picture stands still only ten frames
                 # a second arrive, and segments and new viewers would wait three seconds for one
-                "-force_key_frames", "expr:gte(t,n_forced*0.5)", "-g", str(cfg.fps * 4),
+                "-force_key_frames", "expr:gte(t,n_forced*0.5)", "-g", str(self.fps * 4),
                 "-b:v", str(rate), "-pix_fmt", "yuv420p"]
         copy = "f=mpegts:mpegts_copyts=1:flush_packets=1"
         if rtp_port is None:
@@ -651,10 +653,26 @@ class Encoder:
                       f"[f=rtp:use_fifo=0:onfail=ignore:payload_type={rtsp_push.VIDEO_PT}]"
                       f"rtp://127.0.0.1:{rtp_port}?pkt_size=1200|[{copy}:onfail=ignore]pipe:1"]
 
-    # -- bitrate ------------------------------------------------------------
+    # -- bitrate and size ---------------------------------------------------
     def target_bitrate(self) -> int:
         wanted = mem_suffix(self.cfg.bitrate)
         return self.quality.bitrate(wanted) if self.cfg.adapt else wanted
+
+    def target_step(self) -> tuple[int, int]:
+        """Lines and frames a second for the connections there are, at most what the settings say."""
+        cfg = self.cfg
+        if not cfg.adapt or cfg.v4l2_device():
+            return cfg.height, cfg.fps
+        resizes = not cfg.vf and cfg.layout != "passthrough"
+        return self.quality.step(mem_suffix(cfg.bitrate), quality.ladder(cfg.height, cfg.fps, resizes))
+
+    def _step_is_due(self) -> bool:
+        """True once the picture should be smaller or larger. The size is part of how the encoder starts."""
+        target = self.target_step()
+        if target == (self.height, self.fps):
+            return False
+        log(f"picture {self.height}p{self.fps} -> {target[0]}p{target[1]} ({self.quality.note() or 'recovered'})")
+        return True
 
     def follow_quality(self) -> None:
         """Bring the running encoder to the bitrate the connections can take.
@@ -692,10 +710,10 @@ class Encoder:
     def hw_cmd(self, binary: str, epoch: float, rtp_port: int | None) -> list[str]:
         cfg = self.cfg
         self.live_bitrate = self.target_bitrate()
-        shot = views.view(cfg.layout, cfg.height)
+        shot = views.view(cfg.layout, self.height)
         lens = ["--pose", self.pose.path, "--tell", TURN_PATH, "--fov", str(cfg.fov), "--steady", str(views.STEADY[cfg.steady]),
                 "--level", str(int(cfg.level))] if self.lens else []
-        return [binary, "--shm", cfg.shm, "--layout", cfg.layout, "--fps", str(cfg.fps), *lens,
+        return [binary, "--shm", cfg.shm, "--layout", cfg.layout, "--fps", str(self.fps), *lens,
                 "--size", f"{shot.width}x{shot.height}",
                 "--bitrate", str(self.live_bitrate), "--rtp", str(rtp_port or 0),
                 "--epoch", f"{epoch:.6f}", "--stats", self._progress_path()]
@@ -842,9 +860,9 @@ class Encoder:
             self.pose.stop()                  # nobody needs to know where the head is
         if self.request is not None:
             if hw:
-                shot = (views.lens_view(cfg.layout, cfg.height, cfg.fov) if self.lens
-                        else views.view(cfg.layout, cfg.height))
-            number = self.request.ask(cfg.fps, shot.capture_width if shot else cfg.capture_width,
+                shot = (views.lens_view(cfg.layout, self.height, cfg.fov) if self.lens
+                        else views.view(cfg.layout, self.height))
+            number = self.request.ask(self.fps, shot.capture_width if shot else cfg.capture_width,
                                       shot.region if shot else (0.0, 0.0, 1.0, 1.0))
         needed = shot.region if number is not None and shot else (0.0, 0.0, 1.0, 1.0)
         end = time.monotonic() + 2.0
@@ -881,6 +899,7 @@ class Encoder:
     def _run_session(self) -> int:
         cfg = self.cfg
         os.makedirs(cfg.hls_dir, exist_ok=True)
+        self.height, self.fps = self.target_step()
         device = cfg.v4l2_device()
         if device:
             return self._run_device(device)
@@ -961,7 +980,7 @@ class Encoder:
 
     def _start_over(self) -> bool:
         """Something changed under the running session that only a new one can take in."""
-        return self._sound_is_due() or self._hw_is_due() or self._clock_was_set()
+        return self._sound_is_due() or self._hw_is_due() or self._clock_was_set() or self._step_is_due()
 
     def follow_sound(self) -> None:
         """Headphones plugged in or out: the sound moves to another device, so listen there. Asked every few
@@ -1076,7 +1095,8 @@ class Encoder:
                 tell_wearer(with_mic)
             self.sessions += 1
             self.started_at, self._up_since = time.time(), time.monotonic()
-            log(f"encoder started (layout={cfg.layout}, {what}, {cfg.bitrate})")
+            log(f"encoder started (layout={cfg.layout}, {what}, "
+                f"{self.height}p{self.fps}, {fmt_size(self.live_bitrate)} of {cfg.bitrate})")
             return drive(proc)
         finally:
             if mux is not None:
@@ -1094,6 +1114,7 @@ class Encoder:
             with self._lock:
                 self._proc = self._mux = None
                 self._over.set()
+            self._up_since = 0.0                      # the gap until the next one is ours, not the connection's
             self._close_log(fferr)
 
     @staticmethod
@@ -1143,7 +1164,7 @@ class Encoder:
         reason to repeat one is to keep the playlist and the players alive while nothing is presented.
         """
         cfg = self.cfg
-        interval = 1.0 / cfg.fps
+        interval = 1.0 / self.fps
         due = 0.0                                     # earliest moment the next frame may go, for the fps cap
         last_seq, sent = 0, 0
         last_write = t_report = t_stat = time.monotonic()
@@ -1249,7 +1270,8 @@ class Encoder:
             "last_error": self.last_error,
             "frames": self.frames,
             "layout": self.cfg.layout,
-            "height": self.cfg.height,
+            "height": self.height,
+            "fps_now": self.fps,
             "lens": self.lens and self.alive(),
             "bitrate": self.cfg.bitrate,
             "readers": self.readers(),
@@ -2302,11 +2324,11 @@ def watchdog(cfg: Config, enc: Encoder, ring: FrameRing) -> None:
             if mark[3] == seen[3] and took > 0:
                 src, got = (seen[1] - mark[1]) / took, (seen[2] - mark[2]) / took
             mark = seen
-            starving = src > 0.9 * cfg.fps and got < 0.85 * cfg.fps
+            starving = src > 0.9 * enc.fps and got < 0.85 * enc.fps
             slow = slow + 1 if starving else 0
             if slow >= 3 and enc.uptime() > 20:
                 slow = 0
-                log(f"encoder cannot keep up ({got:.0f} of {cfg.fps} fps), lowering the bitrate")
+                log(f"encoder cannot keep up ({got:.0f} of {enc.fps} fps), lowering the bitrate")
                 enc.quality.too_slow()
         if enc.alive() and enc._encoder_name == "x264":
             enc.follow_quality()

@@ -98,8 +98,8 @@ The numbers come from `scripts/latency_bench.py`, which reads a clock out of the
   timer), a vignette and a wordmark — fading out when you are watching, back when you move.
 - **Leaves the CPU to the game.** ffmpeg runs at `nice 10` (`--nice`), can be capped with `--threads`, and
   the bitrate drops when the encoder cannot keep up.
-- **Follows a weak signal.** The bitrate drops to what a viewer's connection takes and comes back with the
-  signal (`--no-adapt` turns it off).
+- **Follows a weak signal.** The bitrate drops to what a viewer's connection takes, and the picture gets smaller
+  and slower with it instead of falling apart. Both come back with the signal (`--no-adapt` turns it off).
 - **Token auth** for the HTTP side when the port is not private (see [docs/troubleshooting.md](docs/troubleshooting.md#turning-on-token); MediaMTX's own ports are not covered).
 - **Tests without hardware.** More than 170 tests for the ring parser, eye-record parser, command builder,
   segment numbering, HTTP routes, Range requests, event streaming, settings validation and rollback, and

@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- **Automatic picture.** On a weak connection the picture now goes down to 720p and 30 frames a second when the
+  bitrate is too low for more, and back up when the connection has recovered. The bitrate, lines and frame rate in the
+  settings are the most it may use; the panel folds them away while the automatic is on.
+
+### Fixed
+- Short hiccups of the Wi-Fi were taken for a full connection, and a link that carried 3.3 Mbit/s was held at 1.
+- A weak connection was overrun again every few seconds, a freeze each time. What it carries is remembered now, and
+  going beyond it is tried less and less often.
+- After choosing a lower bitrate on a weak connection the stream stayed at the lowest one for most of a minute.
+
 ## [0.3.0] - 2026-12-30
 
 ### Added

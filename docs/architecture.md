@@ -139,9 +139,19 @@ Everything runs at `nice 10`, so a game wins every race for the CPU.
 **Bitrate.** `server/quality.py` decides how much of the wanted bitrate is used. Players report losses,
 freezes and queueing every second; the weakest live viewer decides, because there is one encode for
 everybody. A bad report cuts to a little under what got through, good ones raise it again, and a level that
-failed is left alone for a while. The video chip takes the new value while running (`bitrate <n>` on
+failed is left alone for a while, longer each time it fails again (15 s to 3 min). A Wi-Fi hiccup is not a full
+link: trouble at a bitrate that went well before, and that passes by itself, gives the bitrate back at once and never
+pushes it below 2.5 Mbit/s. When next to nothing arrived the Wi-Fi stood still, and when all of it arrived it only
+jerked; neither says what the link carries, unless it jerks four times in 15 s. Every cut is in the log with its reason (`journalctl --user -u streamframe
+| grep connection:`). `tests/test_quality.py` has a simulated link to try changes of these rules on. The video chip takes the new value while running (`bitrate <n>` on
 sfenc's stdin); x264 has to restart, a 0.3 s freeze, so it follows only real changes. When x264 itself
 cannot keep up, the cut stays until the stream stops.
+
+**Size.** With `adapt` the bitrate, lines and frame rate of the settings are the most it may use. When the bitrate
+that is left is too little for them (under 0.05 bits per pixel) the encoder starts over one or two steps lower:
+1080p60, 720p60, 720p30. It comes back up one step at a time, once the bitrate has been enough for ten seconds, and
+waits longer after each step up that did not last. Every step is a blink of about a second and a new recording
+chunk. A `v4l2:` source keeps its size.
 
 ## Picture age (the truth about "is it live")
 
