@@ -383,3 +383,64 @@ def test_the_log_says_why():
     q.report("a", {"loss": 0.3, "kbps": 5000}, sending=3_000_000)                      # nothing changed, nothing said
     assert len(said) == 1
     assert "30 % lost, 400 ms late, 5.0 of 10.0 Mbit/s arrived; 10.0 -> 3.0 Mbit/s, too much" in said[0]
+
+
+# ----- as the headset saw it: its server drops what does not fit, so the browser counts no loss, only freezes
+
+
+class Headset(Link):
+    """`stalls`: every so many seconds the Wi-Fi all but stops for five. `jerks`: the picture freezes, all arrived."""
+
+    def __init__(self, capacity, stalls=0, jerks=0, **kw):
+        super().__init__(capacity, **kw)
+        self.stalls, self.jerks = stalls, jerks
+
+    def run(self, seconds):
+        for _ in range(int(seconds)):
+            second = int(self.now) - 100
+            self.now += 1
+            rate = self.q.bitrate(self.wanted)
+            self.trouble += rate > self.capacity
+            if self.stalls and second % self.stalls >= self.stalls - 5:
+                report = {"freezes": 1, "queue_ms": 900, "kbps": 0.08 * min(rate, self.capacity) / 1000}
+            elif rate > self.capacity:
+                report = {"freezes": 1, "queue_ms": 300, "kbps": self.capacity / 1000}
+            elif self.jerks and second % self.jerks == 7:
+                report = {"freezes": 1, "kbps": 1.02 * rate / 1000}
+            else:
+                report = {"kbps": rate / 1000}
+            self.q.report("a", report, sending=rate)
+            step = self.q.step(self.wanted, self.steps)
+            self.changes += step != self.step
+            self.step = step
+            self.log.append((step, self.q.bitrate(self.wanted)))
+        return self.step
+
+
+def mean(link, start=60):
+    rates = [rate for _, rate in link.log[start:]]
+    return sum(rates) / len(rates)
+
+
+def test_a_jerk_with_everything_delivered_is_not_answered():
+    link = Headset(50_000_000, jerks=20)
+    assert link.run(300) == (1080, 60) and mean(link, 0) == link.wanted
+
+
+def test_a_stall_says_nothing_about_the_width():
+    """30 December 2026: 17 Mbit/s went well for 40 s, then the Wi-Fi stopped for five. Three of those later the stream
+    sat at 1.7 Mbit/s and the next try was five minutes away."""
+    link = Headset(20_000_000, stalls=60)
+    link.run(900)
+    assert mean(link) > 8_000_000
+    assert min(rate for _, rate in link.log) >= 0.99 * quality.CALM
+
+
+def test_a_weak_link_that_only_freezes_is_met_too():
+    for capacity in (1_600_000, 3_300_000, 6_000_000):
+        link = Headset(capacity)
+        link.run(25)
+        assert link.log[-1][1] <= capacity * 1.2, capacity
+        link.trouble = 0
+        link.run(900)
+        assert link.trouble <= 60 and mean(link) > 0.65 * capacity, (capacity, link.trouble, mean(link))

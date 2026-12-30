@@ -21,7 +21,7 @@ HOLD = 4.0                         # after a cut, wait for its effect before jud
 STEP_UP = 5.0                      # seconds of good reports before each raise
 # Seconds before going past a level that failed. The first time it may have been a dropout; a link that fails
 # there again and again is that wide, and every try costs the viewer a freeze.
-RETRY_WALL = (15.0, 45.0, 90.0, 180.0, 300.0)
+RETRY_WALL = (15.0, 45.0, 90.0, 180.0)
 AFTERMATH = 15.0                   # seconds after a cut in which resent packets may still fill the link
 SETTLED = 30.0                     # seconds everything has to go well before old trouble is forgotten
 AGAIN = 120.0                      # trouble this long after such a try still belongs to the same weak link
@@ -138,19 +138,26 @@ class Quality:
                 known = self._wall is not None and self._failures > 0      # where the limit is
                 beyond = self._factor >= 0.95 * self._wall[0] if known else self._factor > self._proven * 1.02
                 for_long = row >= LASTING
+                clean = arrived > 0 and sending > 0 and self._number(report, "loss") <= 0.03
+                if clean and arrived >= 0.9 * sending and not for_long:
+                    return                           # all of it arrived, only not evenly: less would not help
+                # next to nothing arrived: the Wi-Fi stood still, which says nothing about what it carries otherwise
+                stall = clean and arrived < 0.35 * sending
                 if not beyond and row < 4:
                     share = 0.67                     # one bad second says little about the width of a link
                 risen = now - self._climbed_at < RELAPSE
                 relapse = now - self._forgiven_at < RELAPSE or (risen and not known)
                 # a proven bitrate gets the benefit of the doubt twice: links do get weaker
-                lasting = for_long or (beyond and (known or lossy or risen)) or (relapse and self._relapses > 0)
+                lasting = for_long or (beyond and not stall and (known or lossy or risen)) or (relapse and self._relapses > 0)
                 # In a choked second a browser counts less than the link carries, so what went well before weighs
                 # more. When the link did get weaker, the cut takes that proof away and the next time shows it.
                 carried = max(arrived / sending * self._factor, 1.1 * self._proven) if share < 0.67 else None
                 before = self._factor
-                self._cut(now, "weak connection", share if lasting else 0.67, lasting, relapse, carried)
+                if stall and lasting and self._wanted:
+                    share = min(0.67, max(CALM / self._wanted, 0.6 * arrived / sending * self._factor) / self._factor)
+                self._cut(now, "weak connection", share if lasting else 0.67, lasting, relapse, carried, stall)
                 if self._factor < before:
-                    self._explain(report, sending, before, lasting)
+                    self._explain(report, sending, before, lasting, stall)
             elif not any(b for _, b in self._seen.values()):
                 if self._well_since is None:
                     self._well_since = now
@@ -164,15 +171,15 @@ class Quality:
                 elif held >= SETTLED:
                     self._wall, self._failures = None, 0
 
-    def _explain(self, report: dict, sending: int, before: float, lasting: bool) -> None:
+    def _explain(self, report: dict, sending: int, before: float, lasting: bool, stall: bool) -> None:
         def mbit(share: float) -> str:
             return f"{share * self._wanted / 1e6:.1f}"
         why = [f"{self._number(report, 'loss') * 100:.0f} % lost"] if self._number(report, "loss") > 0.03 else []
         why += [f"{self._number(report, 'queue_ms'):.0f} ms late"] if self._number(report, "queue_ms") > 150 else []
         why += ["the picture froze"] if self._number(report, "freezes") > 0 else []
-        limit = f", limit near {mbit(self._wall[0])}, next try in {RETRY_WALL[self._failures]:.0f} s" if lasting and self._wall else ""
+        limit = f", limit near {mbit(self._wall[0])}, next try in {RETRY_WALL[self._failures]:.0f} s" if lasting and not stall and self._wall else ""
         self._say(f"connection: {', '.join(why)}, {self._number(report, 'kbps') / 1000:.1f} of {sending / 1e6:.1f} Mbit/s arrived; "
-                  f"{mbit(before)} -> {mbit(self._factor)} Mbit/s, {'too much' if lasting else 'a hiccup so far'}{limit}")
+                  f"{mbit(before)} -> {mbit(self._factor)} Mbit/s, {'a hiccup so far' if not lasting else 'a standstill' if stall else 'too much'}{limit}")
 
     def too_slow(self) -> None:
         """The encoder itself cannot keep up. Stays until the stream stops: nothing says it got better."""
@@ -181,14 +188,16 @@ class Quality:
             self._overloads += 1
 
     def _cut(self, now: float, reason: str, share: float, lasting: bool, relapse: bool,
-             carried: float | None) -> None:
+             carried: float | None, stall: bool = False) -> None:
         if now - self._cut_at < HOLD and not (lasting and self._before is not None):
             return                                   # unless it was taken for a hiccup and is none
         lowest = self._low if lasting or not self._wanted else max(self._low, min(1.0, CALM / self._wanted))
         factor = max(lowest, self._factor * share)
         if factor >= self._factor:
             return                                   # as low as this kind of trouble goes
-        if lasting:
+        if lasting and stall:
+            self._peak, self._before, self._relapses = self._before or self._factor, None, 0
+        elif lasting:
             # The level that failed is where the trouble began, not where the last of several cuts found us: until
             # the bitrate went up again it is one and the same trouble.
             if self._wall is None or self._before is not None or self._raised_at > self._cut_at:
@@ -217,8 +226,8 @@ class Quality:
             target, self._before = max(self._factor, 0.95 * self._before), None
             self._factor, self._raised_at, self._climbed_at, self._forgiven_at = target, now, now, now
             return
-        far_below = self._wall is not None and self._factor < 0.4 * self._peak \
-            and not 0.7 < self._factor / self._wall[0] < 1.2           # gently where it failed
+        far_below = self._factor < 0.4 * self._peak \
+            and not (self._wall and 0.7 < self._factor / self._wall[0] < 1.2)      # gently where it failed
         target = min(1.0, self._factor * (1.35 if far_below else 1.15))
         if self._wall and target >= self._wall[0] * 0.95 and now - self._wall[1] < RETRY_WALL[self._failures]:
             return
