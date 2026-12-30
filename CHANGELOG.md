@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **A calm picture** (Steam Frame, flat view on the video chip). The view follows the head like a camera on
+  a gimbal, keeps the horizon level and corrects the lens with its factory calibration, so straight things
+  are straight. `--steady strong|soft|off`, `--level`, `--fov`, or "View" in the settings.
+
 ## [0.2.0] - 2026-12-29
 
 Updating from 0.1.0: run the installer and restart SteamVR once.

@@ -35,6 +35,8 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "steady.h"
 #if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
 #include <arm_neon.h>
 #define SIMD 1
@@ -122,6 +124,7 @@ typedef struct {
     Tap *luma, *chroma;
     uint8_t *y;                       // region as luma
     uint8_t *uv;                      // region as interleaved chroma at half size
+    int x0, y0, x1, y1;               // the part of the region this picture is made from; x in 16s, y even
 } View;
 
 static void tap_set(Tap *t, double u, double v, int sw, int sh) {
@@ -161,6 +164,7 @@ static void view_init(View *g, const char *layout, const Ring *r, int w, int h) 
         die("layout %s is not supported", layout);
     g->sw = (int)r->w & ~1; g->sh = (int)r->h & ~1;
     g->w = w; g->h = h;
+    g->x1 = g->sw; g->y1 = g->sh;
     int cw2 = g->w / 2, ch2 = g->h / 2, sw2 = g->sw / 2, sh2 = g->sh / 2;
     double su = r->w / (double)(r->u1 - r->u0), sv = r->h / (double)(r->v1 - r->v0);
     g->luma = malloc(sizeof(Tap) * (size_t)g->w * g->h);
@@ -184,14 +188,14 @@ static void view_init(View *g, const char *layout, const Ring *r, int w, int h) 
 // BGRA -> BT.709 limited range. Only this step touches the ring, which keeps the time in which the
 // compositor could overwrite the slot well under a millisecond.
 static void to_planes(const View *g, const uint8_t *bgra, size_t stride) {
-    for (int j = 0; j < g->sh; ++j) {
+    for (int j = g->y0; j < g->y1; ++j) {
         const uint8_t *s = bgra + (size_t)j * stride;
         uint8_t *d = g->y + (size_t)j * g->sw;
-        int i = 0;
+        int i = g->x0;
 #ifdef SIMD
         const uint8x16_t k = vreinterpretq_u8_u32(vdupq_n_u32(16 | 157 << 8 | 47 << 16));
         const uint32x4_t base = vdupq_n_u32(16 * 256 + 128);
-        for (; i + 16 <= g->sw; i += 16) {
+        for (; i + 16 <= g->x1; i += 16) {
             uint32x4_t a = vdotq_u32(base, vld1q_u8(s + i * 4), k), b = vdotq_u32(base, vld1q_u8(s + i * 4 + 16), k);
             uint32x4_t c = vdotq_u32(base, vld1q_u8(s + i * 4 + 32), k), e = vdotq_u32(base, vld1q_u8(s + i * 4 + 48), k);
             uint16x8_t lo = vcombine_u16(vshrn_n_u32(a, 8), vshrn_n_u32(b, 8));
@@ -199,17 +203,17 @@ static void to_planes(const View *g, const uint8_t *bgra, size_t stride) {
             vst1q_u8(d + i, vcombine_u8(vmovn_u16(lo), vmovn_u16(hi)));
         }
 #endif
-        for (; i < g->sw; ++i) {
+        for (; i < g->x1; ++i) {
             const uint8_t *p = s + i * 4;
             d[i] = (uint8_t)((16 * p[0] + 157 * p[1] + 47 * p[2] + 16 * 256 + 128) >> 8);
         }
     }
-    for (int j = 0; j < g->sh / 2; ++j) {
+    for (int j = g->y0 / 2; j < g->y1 / 2; ++j) {
         const uint8_t *s0 = bgra + (size_t)(2 * j) * stride, *s1 = s0 + stride;
         uint8_t *d = g->uv + (size_t)j * (g->sw / 2) * 2;
-        int i = 0;
+        int i = g->x0 / 2;
 #ifdef SIMD
-        for (; i + 8 <= g->sw / 2; i += 8) {
+        for (; i + 8 <= g->x1 / 2; i += 8) {
             uint8x16x4_t a = vld4q_u8(s0 + i * 8), b = vld4q_u8(s1 + i * 8);
             int16x8_t c[3];
             for (int n = 0; n < 3; ++n)
@@ -222,7 +226,7 @@ static void to_planes(const View *g, const uint8_t *bgra, size_t stride) {
             vst2_u8(d + i * 2, out);
         }
 #endif
-        for (; i < g->sw / 2; ++i) {
+        for (; i < g->x1 / 2; ++i) {
             const uint8_t *p = s0 + i * 8, *q = s1 + i * 8;
             int b = (p[0] + p[4] + q[0] + q[4] + 2) >> 2, gr = (p[1] + p[5] + q[1] + q[5] + 2) >> 2;
             int r = (p[2] + p[6] + q[2] + q[6] + 2) >> 2;
@@ -230,6 +234,189 @@ static void to_planes(const View *g, const uint8_t *bgra, size_t stride) {
             d[i * 2 + 1] = (uint8_t)(((112 * r - 102 * gr - 10 * b + 128) >> 8) + 128);
         }
     }
+}
+
+// ------------------------------------------------------------------ the view through the real lens
+
+// With sfpose running, the picture is worked out anew for every frame: where the calm camera looks, seen
+// through the lens as SteamVR describes it. Exact at every 16th pixel, straight lines in between; the
+// error of that is a small fraction of a pixel.
+#define BLOCK 16
+typedef struct {
+    PoseMap map;
+    Steady steady;
+    int on;
+    double offset;                    // seconds from the time stamp to the pose it shows
+    int nx, ny;
+    int32_t *at;                      // nx*ny places in the captured frame, x and y in 1/65536 pixel
+    unsigned long posed, missed;      // frames with and without a pose
+    int tell;                         // file that gets the picture's rotation against the head, or -1
+} Lens;
+
+static int lens_init(Lens *l, const char *path, const char *tell, const char *layout, const View *g, double fov, double hz, int level, double offset) {
+    if (!path || !*path || strncmp(layout, "mono-flat", 9) || !pose_open(&l->map, path)) return 0;
+    l->steady = steady_new((Flat){l->map.f, strcmp(layout, "mono-flat-right") == 0, g->w, g->h, tan(fov / 2 * DEG)}, hz, level);
+    l->offset = offset;
+    l->tell = *tell ? open(tell, O_WRONLY | O_CREAT | O_CLOEXEC, 0600) : -1;
+    l->nx = g->w / BLOCK + 1; l->ny = (g->h + BLOCK - 1) / BLOCK + 1;
+    l->at = malloc(sizeof *l->at * 2 * (size_t)l->nx * l->ny);
+    return l->on = l->at != NULL;
+}
+
+// Fills the grid for one frame and notes which part of the captured one it will need.
+static void lens_aim(Lens *l, View *g, const Ring *r, uint64_t stamp) {
+    int32_t lo[2] = {INT32_MAX, INT32_MAX}, hi[2] = {0, 0};
+    double q[4];
+    const int eye = l->steady.flat.eye;
+    l->steady.flat.f = l->map.f;                                            // a restarted sfpose writes a new file
+    Rot view = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};                         // no pose: straight ahead, as it comes
+    if (pose_at(&l->map, stamp + (uint64_t)(int64_t)(l->offset * 1e9), q)) { view = steady_view(&l->steady, q, stamp); l->posed++; }
+    else { l->steady.started = 0; l->missed++; }
+    if (l->tell >= 0) {                                                     // so that a gaze marker can be put right
+        float m[9];
+        for (int i = 0; i < 9; ++i) m[i] = (float)view.m[i / 3][i % 3];
+        if (pwrite(l->tell, m, sizeof m, 0) != sizeof m) { close(l->tell); l->tell = -1; }
+    }
+    double su = r->w / (double)(r->u1 - r->u0), sv = r->h / (double)(r->v1 - r->v0);
+    for (int j = 0; j < l->ny; ++j) for (int i = 0; i < l->nx; ++i) {
+        float u, v;
+        int32_t *a = l->at + 2 * (j * l->nx + i);
+        if (!view_place(&l->steady.flat, view, i * BLOCK, j * BLOCK, &u, &v)) { a[0] = a[1] = INT32_MIN; continue; }
+        a[0] = (int32_t)(fmin(16000, fmax(-16000, ((eye + u) / 2 - r->u0) * su)) * 65536);
+        a[1] = (int32_t)(fmin(16000, fmax(-16000, (v - r->v0) * sv)) * 65536);
+        for (int k = 0; k < 2; ++k) { if (a[k] < lo[k]) lo[k] = a[k]; if (a[k] > hi[k]) hi[k] = a[k]; }
+    }
+    // Between the points of the grid the edge may bulge a little; the neighbours used for blending come on top
+    const int x0 = ((lo[0] >> 16) - 4) & ~15, y0 = ((lo[1] >> 16) - 4) & ~1, x1 = ((hi[0] >> 16) + 20) & ~15, y1 = ((hi[1] >> 16) + 6) & ~1;
+    g->x0 = x0 < 0 ? 0 : x0; g->y0 = y0 < 0 ? 0 : y0;
+    g->x1 = x1 > g->sw ? g->sw : x1; g->y1 = y1 > g->sh ? g->sh : y1;
+}
+
+#ifdef SIMD
+// Offsets and 7-bit fractions of four places along a row; p: first x, first y, step x, step y.
+static inline int32x4_t places(const int32_t p[4], int x, int32_t mx, int32_t my, int bytes, int sst, uint16x4_t *fx, uint16x4_t *fy) {
+    static const int32_t steps[4] = {0, 1, 2, 3};
+    const int32x4_t n = vaddq_s32(vld1q_s32(steps), vdupq_n_s32(x)), zero = vdupq_n_s32(0);
+    int32x4_t px = vminq_s32(vmaxq_s32(vmlaq_n_s32(vdupq_n_s32(p[0]), n, p[2]), zero), vdupq_n_s32(mx));
+    int32x4_t py = vminq_s32(vmaxq_s32(vmlaq_n_s32(vdupq_n_s32(p[1]), n, p[3]), zero), vdupq_n_s32(my));
+    *fx = vshr_n_u16(vmovn_u32(vreinterpretq_u32_s32(px)), 9);
+    *fy = vshr_n_u16(vmovn_u32(vreinterpretq_u32_s32(py)), 9);
+    return vmlaq_n_s32(vmulq_n_s32(vshrq_n_s32(px, 16), bytes), vshrq_n_s32(py, 16), sst);
+}
+
+// The four weights of each place, summing to 128, as upper left, upper right, lower left, lower right.
+static inline uint8x16x2_t weights(uint8x8_t fx, uint8x8_t fy) {
+    uint8x8_t w3 = vshrn_n_u16(vmull_u8(fx, fy), 7), w1 = vsub_u8(fx, w3), w2 = vsub_u8(fy, w3);
+    uint8x8_t w0 = vsub_u8(vsub_u8(vsub_u8(vdup_n_u8(128), w1), w2), w3);
+    uint8x16_t up = vcombine_u8(vzip1_u8(w0, w1), vzip2_u8(w0, w1)), down = vcombine_u8(vzip1_u8(w2, w3), vzip2_u8(w2, w3));
+    uint16x8_t a = vreinterpretq_u16_u8(up), b = vreinterpretq_u16_u8(down);
+    return (uint8x16x2_t){{vreinterpretq_u8_u16(vzip1q_u16(a, b)), vreinterpretq_u8_u16(vzip2q_u16(a, b))}};
+}
+
+// Eight neighbours on the picture mostly come from a small patch of the panel: 16 pixels by 4 rows, which
+// is one table lookup instead of sixteen loads. 0 = they do not fit into one, or it would leave the plane.
+static inline int patch8(const uint8_t *src, int sst, int sh, const int32_t p[4], int x, int32_t mx, int32_t my, uint8_t *out) {
+    static const int32_t steps[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    const int32_t xa = p[0] + x * p[2], xb = xa + 7 * p[2], ya = p[1] + x * p[3], yb = ya + 7 * p[3];
+    const int32_t x0 = (xa < xb ? xa : xb) >> 16, x1 = (xa < xb ? xb : xa) >> 16, y0 = (ya < yb ? ya : yb) >> 16, y1 = (ya < yb ? yb : ya) >> 16;
+    if (x1 - x0 > 14 || y1 - y0 > 2 || x0 < 0 || y0 < 0 || x1 > mx >> 16 || y1 > my >> 16 || y0 + 4 >= sh) return 0;
+    const uint8_t *q = src + (size_t)y0 * sst + x0;
+    const uint8x16x4_t rows = {{vld1q_u8(q), vld1q_u8(q + sst), vld1q_u8(q + 2 * sst), vld1q_u8(q + 3 * sst)}};
+    const int32x4_t n0 = vld1q_s32(steps), n1 = vld1q_s32(steps + 4), bx = vdupq_n_s32(xa - (x0 << 16)), by = vdupq_n_s32(ya - (y0 << 16));
+    // places inside the patch: at most 20 bits, of which the top 7 behind the point are the weight
+    uint16x8_t px = vcombine_u16(vshrn_n_u32(vreinterpretq_u32_s32(vmlaq_n_s32(bx, n0, p[2])), 9), vshrn_n_u32(vreinterpretq_u32_s32(vmlaq_n_s32(bx, n1, p[2])), 9));
+    uint16x8_t py = vcombine_u16(vshrn_n_u32(vreinterpretq_u32_s32(vmlaq_n_s32(by, n0, p[3])), 9), vshrn_n_u32(vreinterpretq_u32_s32(vmlaq_n_s32(by, n1, p[3])), 9));
+    const uint8x8_t m7 = vdup_n_u8(127);
+    const uint8x16x2_t w = weights(vand_u8(vmovn_u16(px), m7), vand_u8(vmovn_u16(py), m7));
+    const uint8x8_t at = vadd_u8(vshrn_n_u16(px, 7), vshl_n_u8(vshrn_n_u16(py, 7), 4));
+    static const uint8_t near[16] = {0, 1, 16, 17, 0, 1, 16, 17, 0, 1, 16, 17, 0, 1, 16, 17};
+    const uint8x16_t two = vcombine_u8(vzip1_u8(at, at), vzip2_u8(at, at)), around = vld1q_u8(near);
+    const uint16x8_t t = vreinterpretq_u16_u8(two);
+    const uint8x16_t lo = vqtbl4q_u8(rows, vaddq_u8(vreinterpretq_u8_u16(vzip1q_u16(t, t)), around)), hi = vqtbl4q_u8(rows, vaddq_u8(vreinterpretq_u8_u16(vzip2q_u16(t, t)), around));
+    const uint32x4_t half = vdupq_n_u32(64);
+    vst1_u8(out, vmovn_u16(vcombine_u16(vshrn_n_u32(vdotq_u32(half, lo, w.val[0]), 7), vshrn_n_u32(vdotq_u32(half, hi, w.val[1]), 7))));
+    return 1;
+}
+
+static inline void taps8(const uint8_t *src, int sst, const int32_t p[4], int x, int32_t mx, int32_t my, uint8_t *out) {
+    uint16x4_t fx[2], fy[2];
+    int32_t at[8];
+    vst1q_s32(at, places(p, x, mx, my, 1, sst, &fx[0], &fy[0]));
+    vst1q_s32(at + 4, places(p, x + 4, mx, my, 1, sst, &fx[1], &fy[1]));
+    const uint8x16x2_t w = weights(vmovn_u16(vcombine_u16(fx[0], fx[1])), vmovn_u16(vcombine_u16(fy[0], fy[1])));
+    uint16x8_t a = vdupq_n_u16(0), b = a;
+#define PAIR(v, lane, from) v = vld1q_lane_u16((const uint16_t *)(const void *)(from), v, lane)
+    PAIR(a, 0, src + at[0]); PAIR(a, 1, src + at[0] + sst); PAIR(a, 2, src + at[1]); PAIR(a, 3, src + at[1] + sst);
+    PAIR(a, 4, src + at[2]); PAIR(a, 5, src + at[2] + sst); PAIR(a, 6, src + at[3]); PAIR(a, 7, src + at[3] + sst);
+    PAIR(b, 0, src + at[4]); PAIR(b, 1, src + at[4] + sst); PAIR(b, 2, src + at[5]); PAIR(b, 3, src + at[5] + sst);
+    PAIR(b, 4, src + at[6]); PAIR(b, 5, src + at[6] + sst); PAIR(b, 6, src + at[7]); PAIR(b, 7, src + at[7] + sst);
+#undef PAIR
+    const uint32x4_t half = vdupq_n_u32(64);
+    uint16x4_t lo = vshrn_n_u32(vdotq_u32(half, vreinterpretq_u8_u16(a), w.val[0]), 7), hi = vshrn_n_u32(vdotq_u32(half, vreinterpretq_u8_u16(b), w.val[1]), 7);
+    vst1_u8(out, vmovn_u16(vcombine_u16(lo, hi)));
+}
+
+static inline void taps4uv(const uint8_t *src, int sst, const int32_t p[4], int x, int32_t mx, int32_t my, uint8_t *out) {
+    static const uint8_t sort[16] = {0, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15};     // U and V apart
+    uint16x4_t fx, fy;
+    int32_t at[4];
+    vst1q_s32(at, places(p, x, mx, my, 2, sst, &fx, &fy));
+    const uint32x4_t w = vreinterpretq_u32_u8(weights(vmovn_u16(vcombine_u16(fx, fx)), vmovn_u16(vcombine_u16(fy, fy))).val[0]);
+    uint32x4_t a = vdupq_n_u32(0), b = a;
+#define FOUR(v, lane, from) v = vld1q_lane_u32((const uint32_t *)(const void *)(from), v, lane)
+    FOUR(a, 0, src + at[0]); FOUR(a, 1, src + at[0] + sst); FOUR(a, 2, src + at[1]); FOUR(a, 3, src + at[1] + sst);
+    FOUR(b, 0, src + at[2]); FOUR(b, 1, src + at[2] + sst); FOUR(b, 2, src + at[3]); FOUR(b, 3, src + at[3] + sst);
+#undef FOUR
+    const uint8x16_t order = vld1q_u8(sort);
+    const uint32x4_t half = vdupq_n_u32(64);
+    uint16x4_t lo = vshrn_n_u32(vdotq_u32(half, vqtbl1q_u8(vreinterpretq_u8_u32(a), order), vreinterpretq_u8_u32(vzip1q_u32(w, w))), 7);
+    uint16x4_t hi = vshrn_n_u32(vdotq_u32(half, vqtbl1q_u8(vreinterpretq_u8_u32(b), order), vreinterpretq_u8_u32(vzip2q_u32(w, w))), 7);
+    vst1_u8(out, vmovn_u16(vcombine_u16(lo, hi)));
+}
+#endif
+
+// One plane, `ch` bytes a pixel, `size` pixels a block side; `half` is set for the chroma plane.
+static void lens_plane(const Lens *l, const uint8_t *src, int sw, int sh, uint8_t *dst, size_t stride, int w, int h, int ch, int half) {
+    const int size = BLOCK >> half, sst = sw * ch;
+    const int32_t mx = (sw - 2) * 65536 + 65535, my = (sh - 2) * 65536 + 65535;
+    for (int by = 0; by * size < h; ++by) for (int bx = 0; bx * size < w; ++bx) {
+        const int32_t *a = l->at + 2 * (by * l->nx + bx), *b = a + 2, *c = a + 2 * l->nx, *d = c + 2;
+        const int rows = h - by * size < size ? h - by * size : size;
+        uint8_t *out = dst + (size_t)by * size * stride + (size_t)bx * size * ch;
+        if (a[0] == INT32_MIN || b[0] == INT32_MIN || c[0] == INT32_MIN || d[0] == INT32_MIN) {
+            for (int y = 0; y < rows; ++y) memset(out + (size_t)y * stride, half ? 128 : 16, (size_t)size * ch);
+            continue;
+        }
+        const int sf = 4 - half;
+        for (int y = 0; y < rows; ++y) {
+            // left and right end of this row, then even steps between them
+            int32_t p[4];
+            for (int k = 0; k < 2; ++k) {
+                int64_t le = a[k] + (((int64_t)c[k] - a[k]) * (2 * y + 1) >> (sf + 1)), ri = b[k] + (((int64_t)d[k] - b[k]) * (2 * y + 1) >> (sf + 1));
+                int64_t step = (ri - le) >> sf;
+                p[k] = (int32_t)(((le + step / 2) >> half) - 32768); p[2 + k] = (int32_t)(step >> half);
+            }
+            uint8_t *o = out + (size_t)y * stride;
+            int x = 0;
+#ifdef SIMD
+            if (ch == 1) for (; x + 8 <= size; x += 8) { if (!patch8(src, sst, sh, p, x, mx, my, o + x)) taps8(src, sst, p, x, mx, my, o + x); }
+            else for (; x + 4 <= size; x += 4) taps4uv(src, sst, p, x, mx, my, o + 2 * x);
+#endif
+            for (; x < size; ++x) {
+                int32_t px = p[0] + x * p[2], py = p[1] + x * p[3];
+                px = px < 0 ? 0 : px > mx ? mx : px; py = py < 0 ? 0 : py > my ? my : py;
+                const uint8_t *s = src + (size_t)(py >> 16) * sst + (size_t)(px >> 16) * ch;
+                int fx = px >> 9 & 127, fy = py >> 9 & 127, w3 = fx * fy >> 7, w1 = fx - w3, w2 = fy - w3, w0 = 128 - w1 - w2 - w3;
+                for (int k = 0; k < ch; ++k)
+                    o[x * ch + k] = (uint8_t)((s[k] * w0 + s[ch + k] * w1 + s[sst + k] * w2 + s[sst + ch + k] * w3 + 64) >> 7);
+            }
+        }
+    }
+}
+
+static void lens_draw(const Lens *l, const View *g, uint8_t *dst, size_t stride, size_t uv_offset) {
+    lens_plane(l, g->y, g->sw, g->sh, dst, stride, g->w, g->h, 1, 0);
+    lens_plane(l, g->uv, g->sw / 2, g->sh / 2, dst + uv_offset, stride, g->w / 2, g->h / 2, 2, 1);
 }
 
 static void remap(const View *g, uint8_t *dst, size_t stride, size_t uv_offset) {
@@ -574,11 +761,12 @@ static int read_commands(Codec *c) {
     return 1;
 }
 
-static void write_stats(const char *path, unsigned long frames, double fps, double encode, double convert) {
+static void write_stats(const char *path, unsigned long frames, double fps, double encode, double convert, const Lens *l) {
     char tmp[512];
     if (!path || !*path || snprintf(tmp, sizeof tmp, "%s.new", path) >= (int)sizeof tmp) return;
     FILE *f = fopen(tmp, "w");
     if (!f) return;
+    fprintf(f, "lens=%d\nposed=%lu\nmissed=%lu\n", l->on, l->posed, l->missed);
     fprintf(f, "frame=%lu\nfps=%.1f\nencode_ms=%.1f\nconvert_ms=%.1f\n", frames, fps, encode, convert);
     fclose(f);
     if (rename(tmp, path)) unlink(tmp);
@@ -586,12 +774,17 @@ static void write_stats(const char *path, unsigned long frames, double fps, doub
 
 int main(int argc, char **argv) {
     Ring ring = {.path = "/dev/shm/streamframe_frames"};
-    const char *layout = "mono-flat", *device = "", *stats = "";
+    const char *layout = "mono-flat", *device = "", *stats = "", *pose = "", *tell = "";
+    double fov = 80, steady = .35, pose_offset = .020;
+    // ^ a frame shows the head as it will be 20 ms after it was presented. Measured on a Steam Frame: how fast the
+    //   picture turned against how fast the head did, 42 s of looking around, 18 to 22 ms in each third of it
+    int level = 1;
     int fps = 60, bitrate = 10000000, port = 0, probe = 0, width = 1280, height = 720;
     double epoch = 0;
     static const struct option opts[] = {
         {"shm", 1, 0, 's'}, {"layout", 1, 0, 'l'}, {"device", 1, 0, 'd'}, {"stats", 1, 0, 't'},
         {"fps", 1, 0, 'f'}, {"bitrate", 1, 0, 'b'}, {"rtp", 1, 0, 'p'}, {"epoch", 1, 0, 'e'},
+        {"pose", 1, 0, 'P'}, {"fov", 1, 0, 'F'}, {"steady", 1, 0, 'S'}, {"level", 1, 0, 'L'}, {"pose-offset", 1, 0, 'O'}, {"tell", 1, 0, 'T'},
         {"size", 1, 0, 'z'}, {"probe", 0, 0, 'q'}, {0, 0, 0, 0}};
     for (int c; (c = getopt_long(argc, argv, "", opts, NULL)) != -1;) switch (c) {
         case 's': ring.path = optarg; break;
@@ -603,11 +796,18 @@ int main(int argc, char **argv) {
         case 'p': port = atoi(optarg); break;
         case 'e': epoch = atof(optarg); break;
         case 'z': if (sscanf(optarg, "%dx%d", &width, &height) != 2) die("bad size"); break;
+        case 'P': pose = optarg; break;
+        case 'T': tell = optarg; break;
+        case 'F': fov = atof(optarg); break;
+        case 'S': steady = atof(optarg); break;
+        case 'L': level = atoi(optarg); break;
+        case 'O': pose_offset = atof(optarg) / 1e3; break;
         case 'q': probe = 1; break;
         default: return 2;
     }
     if (probe) { close(open_encoder(device)); return 0; }     // "is there an encoder I may use?"
     if (fps < 1 || fps > 240 || bitrate < 100000) die("bad fps or bitrate");
+    if (!(fov >= 40 && fov <= 100) || !(steady >= 0 && steady <= 5)) die("bad field of view or steadiness");
     if (width < 96 || height < 96 || width > 8192 || height > 8192 || width % 2 || height % 2) die("bad size");
 
     struct sigaction sa = {.sa_handler = on_signal};
@@ -619,6 +819,9 @@ int main(int argc, char **argv) {
     const Ring first = ring;
     View view;
     view_init(&view, layout, &ring, width, height);
+    Lens lens = {0};
+    if (*pose && !lens_init(&lens, pose, tell, layout, &view, fov, steady, level, pose_offset))
+        fprintf(stderr, "sfenc: no pose at %s, the view is approximate and follows the head\n", pose);
     Codec codec;
     // keyframes are asked for by the clock below; the encoder's own count is only a safety net
     codec_open(&codec, device, view.w, view.h, fps, bitrate, fps * 4);
@@ -643,7 +846,9 @@ int main(int argc, char **argv) {
         double t = now_mono();
         if (t - t_ring > 1) {
             t_ring = t;
+            alarm(5);                                                       // a loop that hangs ends here; the daemon starts us again
             struct stat st;
+            if (lens.on && !stat(pose, &st) && st.st_ino != lens.map.inode) pose_open(&lens.map, pose);   // a new sfpose
             if (stat(ring.path, &st) || st.st_ino != ring.inode) {          // the compositor restarted
                 if (ring_open(&ring)) {
                     if (ring.w != first.w || ring.h != first.h || memcmp(&ring.u0, &first.u0, 4 * sizeof(float)))
@@ -670,6 +875,7 @@ int main(int argc, char **argv) {
             if (slot >= 0) {
                 memcpy(&taken, ring.map + RING_HDR + (size_t)slot * ring.slot + 8, 8);
                 const uint8_t *px = ring.map + RING_HDR + (size_t)slot * ring.slot + SLOT_HDR;
+                if (lens.on) lens_aim(&lens, &view, &ring, taken ? taken : (uint64_t)(t * 1e9));
                 to_planes(&view, px, (size_t)ring.w * 4);
                 __atomic_thread_fence(__ATOMIC_ACQUIRE);
                 fresh = ring_seq(&ring, slot) == best;                      // overwritten meanwhile: try again
@@ -681,7 +887,8 @@ int main(int argc, char **argv) {
             }
             if (fresh || (last && t - last_write > 0.1)) {                  // a still picture keeps players alive
                 int i = codec.free_in[--codec.nfree];
-                remap(&view, codec.in[i].p, codec.stride, codec.uv_offset);
+                if (lens.on) lens_draw(&lens, &view, codec.in[i].p, codec.stride, codec.uv_offset);
+                else remap(&view, codec.in[i].p, codec.stride, codec.uv_offset);
                 // count from the moment it was presented when the layer says so, not from when we saw it
                 double from = fresh && t - (double)taken / 1e9 >= 0 && t - (double)taken / 1e9 < 0.5 ? (double)taken / 1e9 : t;
                 double wall = now_wall() - (now_mono() - from) - epoch;
@@ -735,10 +942,11 @@ int main(int argc, char **argv) {
         if (commands && !read_commands(&codec)) break;
         if (t - t_stat >= 1) {
             write_stats(stats, frames, (double)window / (t - t_stat), window ? sum_encode / (double)window * 1000 : 0,
-                        window ? sum_convert / (double)window * 1000 : 0);
+                        window ? sum_convert / (double)window * 1000 : 0, &lens);
             t_stat = t; window = 0; sum_encode = sum_convert = 0;
         }
     }
+    alarm(0);
     int ty = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
     xioctl(codec.fd, VIDIOC_STREAMOFF, &ty);
     ty = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;

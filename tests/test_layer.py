@@ -102,6 +102,14 @@ def assert_shows(pixels, head, x0, y0):
     assert wrong == 0
 
 
+@pytest.fixture(scope="module", autouse=True)
+def warm_driver(tmp_path_factory):
+    """The first Vulkan program on a fresh machine loads the driver from a cold disk, which took GitHub longer
+    than the two seconds the tests below wait for a frame."""
+    with Host(tmp_path_factory.mktemp("warm"), seconds=0.2):
+        pass
+
+
 def test_without_a_request_it_captures_everything_as_before(tmp_path):
     with Host(tmp_path, STREAMFRAME_CAP_W="1024") as host:
         assert host.until(lambda: host.frame()[0] > 3)

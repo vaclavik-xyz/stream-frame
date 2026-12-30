@@ -52,6 +52,9 @@ The numbers come from `scripts/latency_bench.py`, which reads a clock out of the
   segment numbering preserved so players do not see a discontinuity.
 - **Flat picture for a TV.** The left eye's fish-eye image is unwarped to 16:9 (`mono-flat`), because a
   side-by-side stereo frame on a TV is useless. Stereo and square layouts are one flag away.
+- **A calm picture.** A head trembles and tilts all the time, which is hard to watch on a TV. On a Steam
+  Frame the flat view follows the head like a camera on a gimbal and keeps the horizon level, seen through
+  the lens as it was measured at the factory, so straight things are straight. One setting turns it off.
 - **Self-healing on both ends.** The page reconnects by itself and returns from HLS to live video when it
   can; the daemon re-opens the capture ring when the compositor restarts, reconnects to MediaMTX, and
   keeps viewers connected while an encoder is replaced (a 0.3 s freeze).
@@ -167,6 +170,7 @@ curl -s http://<host>:8101/status | python3 -m json.tool
 
 ```
 --layout mono-flat|mono-round|stereo|mono-flat-right   what to send to the TV (default mono-flat)
+--steady strong|soft|off   --no-level   --fov 60|70|80  the calm picture of the flat view (Steam Frame)
 --vf "<ffmpeg filter>"                                bypass the presets entirely
 --bitrate 4M          --fps 60          --preset ultrafast
 --hls-time 1          --hls-window 16   --idle 30    --encoder auto|x264

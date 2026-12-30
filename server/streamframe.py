@@ -28,6 +28,7 @@ import hmac
 import http.server
 import ipaddress
 import json
+import math
 import mmap
 import os
 import re
@@ -47,6 +48,7 @@ from urllib.parse import parse_qs, urlparse
 
 import capture_request
 import clip as clips
+import headpose
 import hotspot
 import network
 import quality
@@ -65,6 +67,8 @@ SLOTS = 3
 SLOT_HDR = 16
 
 RTSP_PATH = "vr"
+POSE_PATH = "/dev/shm/streamframe_pose"
+TURN_PATH = "/dev/shm/streamframe_view"          # how the calm picture is turned against the head, from sfenc
 RING_PATH, WANT_PATH = "/dev/shm/streamframe_frames", "/dev/shm/streamframe_want"
 
 HLS_FLAGS = "delete_segments+omit_endlist+independent_segments+program_date_time"
@@ -187,6 +191,9 @@ class Config:
     fps: int = 60
     bitrate: str = "4M"
     height: int = 720                  # lines of the encoded picture, 720 or 1080
+    fov: int = 80                      # degrees from left to right, when the real lens is known
+    steady: str = "strong"             # off | soft | strong: how much of the head's trembling to take out
+    level: bool = True                 # keep the horizon level when the head tilts
     preset: str = "ultrafast"
     encoder: str = "auto"              # auto = the video chip when bin/sfenc can use it | x264
     layout: str = "mono-flat"
@@ -484,6 +491,9 @@ class Encoder:
         if want == "auto":
             # a ring somewhere else belongs to a test or to another machine's setup: leave the real layer alone
             want = WANT_PATH if cfg.shm == RING_PATH else ""
+        # beside the real ring only, like the request: a test must not talk to SteamVR
+        self.pose = headpose.HeadPose(find_tool("sfpose") if cfg.shm == RING_PATH else "", POSE_PATH, log)
+        self.lens = False                     # whether the running encoder sees through the real lens
         self.request = capture_request.CaptureRequest(want) if want else None
         self.live_bitrate = 0                 # what the running encoder was told, bits per second
         self._restarted_at = 0.0
@@ -644,7 +654,9 @@ class Encoder:
         cfg = self.cfg
         self.live_bitrate = self.target_bitrate()
         shot = views.view(cfg.layout, cfg.height)
-        return [binary, "--shm", cfg.shm, "--layout", cfg.layout, "--fps", str(cfg.fps),
+        lens = ["--pose", self.pose.path, "--tell", TURN_PATH, "--fov", str(cfg.fov), "--steady", str(views.STEADY[cfg.steady]),
+                "--level", str(int(cfg.level))] if self.lens else []
+        return [binary, "--shm", cfg.shm, "--layout", cfg.layout, "--fps", str(cfg.fps), *lens,
                 "--size", f"{shot.width}x{shot.height}",
                 "--bitrate", str(self.live_bitrate), "--rtp", str(rtp_port or 0),
                 "--epoch", f"{epoch:.6f}", "--stats", self._progress_path()]
@@ -745,6 +757,7 @@ class Encoder:
                 self._close_push()
                 if self.request is not None:
                     self.request.rest()                  # the compositor gets its time back
+                self.pose.stop()
                 self._sound_back, self._mute_until = False, 0.0      # the next viewer gets a fresh try
                 self._want.wait()
             if self._shutdown.is_set() or not self._want.is_set():
@@ -765,15 +778,24 @@ class Encoder:
             self.restarts += 1
             self._shutdown.wait(min(0.2 * self.restarts, 3.0))
         self._close_push()
+        self.pose.stop()
         if self.request is not None:
             self.request.close()
 
     def _open_ring(self, hw: bool) -> bool:
         """Ask the layer for what this encoder needs and wait for the first ring that has it."""
         cfg = self.cfg
-        number = None
+        number = shot = None
+        self.lens = False
+        if hw and cfg.layout.startswith("mono-flat"):
+            self.pose.start()
+            self.lens = self.pose.ready()
+        else:
+            self.pose.stop()                  # nobody needs to know where the head is
         if self.request is not None:
-            shot = views.view(cfg.layout, cfg.height) if hw else None
+            if hw:
+                shot = (views.lens_view(cfg.layout, cfg.height, cfg.fov) if self.lens
+                        else views.view(cfg.layout, cfg.height))
             number = self.request.ask(cfg.fps, shot.capture_width if shot else cfg.capture_width,
                                       shot.region if shot else (0.0, 0.0, 1.0, 1.0))
         needed = shot.region if number is not None and shot else (0.0, 0.0, 1.0, 1.0)
@@ -871,6 +893,8 @@ class Encoder:
             if self.ring.stale():
                 self.ring.open()
             self.frames = before + int(self._progress("frame"))
+            if self.lens:
+                self.pose.start()                     # SteamVR may have restarted and taken it along
             self.follow_quality()
         return self._watch(proc, tick)
 
@@ -1110,6 +1134,7 @@ class Encoder:
             "frames": self.frames,
             "layout": self.cfg.layout,
             "height": self.cfg.height,
+            "lens": self.lens and self.alive(),
             "bitrate": self.cfg.bitrate,
             "readers": self.readers(),
             "encode_ms": self.encode_ms() if self.alive() else None,
@@ -1748,17 +1773,24 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def _gaze_payload(self) -> dict:
         """Latest sample shaped for a player: degrees, plus -1..1 placement inside the flat image."""
         half_h, half_v = (v / 2.0 for v in self.cfg.gaze_fov_pair())
+        lens = getattr(self.enc, "lens", False)
+        if lens:                       # the picture is a true flat view, so its edges are known
+            half_h = self.cfg.fov / 2.0
+            half_v = math.degrees(math.atan(math.tan(math.radians(half_h)) * 9 / 16))
         info = self.gaze.info() if self.gaze is not None else {"available": False, "error": "gaze off"}
         sample = self.gaze.latest() if self.gaze is not None else None
         if sample is None:
             return {"available": False, **info, "fov": [half_h * 2, half_v * 2]}
-        norm = lambda value, half: max(-1.0, min(1.0, value / half))  # noqa: E731
+        if lens:
+            x, y = views.on_picture(sample["yaw"], sample["pitch"], self.cfg.fov, picture_turn())
+        else:
+            x, y = (max(-1.0, min(1.0, v)) for v in (sample["yaw"] / half_h, sample["pitch"] / half_v))
         return {
             **info,
             "fov": [half_h * 2, half_v * 2],
             **sample,
-            "x": round(norm(sample["yaw"], half_h), 4),
-            "y": round(norm(sample["pitch"], half_v), 4),
+            "x": round(x, 4),
+            "y": round(y, 4),
         }
 
     def _gaze_file(self, head: bool = False) -> None:
@@ -1941,6 +1973,24 @@ def audio_input_args(audio: str, epoch: float | None = None) -> list[str]:
 _OPUS: bool | None = None
 
 
+def picture_turn(path: str = TURN_PATH) -> tuple[float, ...] | None:
+    """How the picture is turned against the head right now, None when the encoder does not say."""
+    try:
+        with open(path, "rb") as fh:
+            return struct.unpack("<9f", fh.read(36))
+    except (OSError, struct.error):
+        return None
+
+
+def find_tool(name: str) -> str:
+    """One of our compiled helpers, "" when it is not built."""
+    for folder in ("bin", "build"):
+        path = os.path.abspath(os.path.join(HERE, "..", folder, name))
+        if os.access(path, os.X_OK):
+            return path
+    return ""
+
+
 def find_sfenc() -> str:
     """The hardware encoder helper, "" when it is not built or this machine has no such encoder."""
     for path in (os.path.join(HERE, "..", "bin", "sfenc"), os.path.join(HERE, "..", "build", "sfenc")):
@@ -2038,6 +2088,12 @@ def build_config(argv=None) -> Config:
     ap.add_argument("--bitrate", default="4M")
     ap.add_argument("--height", type=int, default=720, choices=views.HEIGHTS,
                     help="lines of the encoded picture; 1080 is meant for the video chip")
+    ap.add_argument("--fov", type=int, default=80, choices=views.FOVS,
+                    help="degrees the flat view shows from left to right (needs SteamVR's OpenVR library)")
+    ap.add_argument("--steady", default="strong", choices=sorted(views.STEADY),
+                    help="how much of the head's trembling to take out of the picture (same)")
+    ap.add_argument("--level", action=argparse.BooleanOptionalAction, default=True,
+                    help="keep the horizon level when the head tilts (same)")
     ap.add_argument("--preset", default="ultrafast")
     ap.add_argument("--encoder", default=_env("ENCODER", "auto"), choices=("auto", "x264"),
                     help="auto = the headset's video chip when it is usable, x264 = always the CPU")

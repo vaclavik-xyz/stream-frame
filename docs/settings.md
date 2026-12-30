@@ -11,6 +11,9 @@ and it is built so that a mistake costs a second of picture, never a dead stream
 | `height` | 720, 1080 | encoder |
 | `fps` | 15 – 120 | encoder |
 | `layout` | `mono-flat`, `mono-flat-right`, `mono-round`, `passthrough`, `stereo` | encoder |
+| `steady` | `off`, `soft`, `strong` | encoder |
+| `level` | on / off | encoder |
+| `fov` | 60, 70, 80 degrees | encoder |
 | `threads` | 0 – 8 (0 = whatever x264 picks; the video chip ignores it) | encoder |
 | `nice` | 0 – 19 | encoder |
 | `adapt` | on / off | encoder |
@@ -20,7 +23,8 @@ and it is built so that a mistake costs a second of picture, never a dead stream
 
 Everything except `gaze` lives in the encoder's command line, so it costs a restart: the picture blinks,
 live viewers stay connected, the open MP4 chunk is closed properly and a new one starts.
-`gaze` only starts or stops the reader, so the picture never notices.
+`gaze` only starts or stops the reader, so the picture never notices. `steady`, `level` and `fov` need the
+real lens (`docs/architecture.md`); the panel shows them only while a stream uses it.
 
 ## What a change does, in order
 

@@ -69,15 +69,18 @@ else
   say "building the Vulkan layer"
   run make -C "$REPO" layer
   say "building the hardware encoder helper"
+  run make -C "$REPO" sfpose || echo "  ! sfpose not built — the picture will move with every tremble of the head" >&2
   run make -C "$REPO" sfenc || echo "  ! not built — the CPU will encode instead, at about ten times the cost" >&2
 fi
 
 say "installing to $PREFIX"
 run install -d "$PREFIX/bin" "$PREFIX/layer" "$PREFIX/config" "$PREFIX/server/web"
 run install -m 755 "$REPO/build/libvrcap.so"      "$PREFIX/layer/libvrcap.so"
-if [[ $DRY -eq 1 || -f "$REPO/build/sfenc" ]]; then
-  run install -m 755 "$REPO/build/sfenc"          "$PREFIX/bin/sfenc"
-fi
+for tool in sfenc sfpose; do
+  if [[ $DRY -eq 1 || -f "$REPO/build/$tool" ]]; then
+    run install -m 755 "$REPO/build/$tool"        "$PREFIX/bin/$tool"
+  fi
+done
 run install -m 755 "$REPO/server/streamframe.py"  "$PREFIX/server/streamframe.py"
 run install -m 644 "$REPO/server/settings.py"     "$PREFIX/server/settings.py"
 run install -m 644 "$REPO/server/gaze.py"         "$PREFIX/server/gaze.py"
@@ -86,6 +89,7 @@ run install -m 644 "$REPO/server/clip.py"         "$PREFIX/server/clip.py"
 run install -m 644 "$REPO/server/network.py"      "$PREFIX/server/network.py"
 run install -m 644 "$REPO/server/quality.py"      "$PREFIX/server/quality.py"
 run install -m 644 "$REPO/server/view.py"         "$PREFIX/server/view.py"
+run install -m 644 "$REPO/server/headpose.py"     "$PREFIX/server/headpose.py"
 run install -m 644 "$REPO/server/capture_request.py" "$PREFIX/server/capture_request.py"
 run install -m 644 "$REPO/server/rtsp_push.py"    "$PREFIX/server/rtsp_push.py"
 run install -m 644 "$REPO/server/vrstreamd.py"    "$PREFIX/server/vrstreamd.py"

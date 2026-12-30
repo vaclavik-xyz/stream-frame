@@ -22,6 +22,36 @@ class View:
     capture_width: int               # pixels worth having across the region
 
 
+FOVS = (60, 70, 80)                  # degrees; the lens has no more to give
+# How calm: the pace in Hz at which the picture follows the head. 0 = it is the head.
+STEADY = {"off": 0.0, "soft": 0.7, "strong": 0.35}
+PANEL_PER_RADIAN = 1346 / 2160       # pixels per radian straight ahead, for each pixel of an eye's width
+
+
+def lens_view(layout: str, height: int, fov: float) -> View:
+    """The flat view through the real lens. It moves inside the eye's picture, so it needs all of it."""
+    width = height * 16 // 9
+    eye = 0.5 if layout == "mono-flat-right" else 0.0
+    per_radian = width / 2 / math.tan(math.radians(fov / 2))
+    return View(width, height, (eye, 0.0, eye + 0.5, 1.0), math.ceil(1.1 * per_radian / PANEL_PER_RADIAN))
+
+
+
+def on_picture(yaw: float, pitch: float, fov: float, turn: tuple | None = None) -> tuple[float, float]:
+    """Where a direction (degrees to the right and up) is on the flat picture: -1..1 each way.
+
+    `turn` is the picture's rotation against the head, as sfenc tells it for every frame.
+    """
+    # both angles are measured from straight ahead (server/gaze.py), so their tangents are the direction
+    x, y, z = (*(math.tan(math.radians(max(-80.0, min(80.0, a)))) for a in (yaw, pitch)), -1.0)
+    if turn:
+        x, y, z = (turn[i] * x + turn[i + 3] * y + turn[i + 6] * z for i in range(3))
+    if z > -0.05:                    # behind the picture
+        z = -0.05
+    half = math.tan(math.radians(fov / 2))
+    return max(-1.0, min(1.0, x / -z / half)), max(-1.0, min(1.0, y / -z / (half * 9 / 16)))
+
+
 def view(layout: str, height: int) -> View:
     if height not in HEIGHTS:
         raise ValueError(f"height has to be one of {', '.join(map(str, HEIGHTS))}")

@@ -12,7 +12,7 @@ MANIFEST    := layer/vrcap_layer.json
 # the hardware encoder helper: Linux only, optional, and quick only with the CPU's dot product
 SFENC_ARCH  ?= $(if $(filter aarch64,$(shell uname -m)),-march=armv8.2-a+dotprod,)
 
-.PHONY: all layer layer-test sfenc test lint run install install-layer install-units clean
+.PHONY: all layer layer-test sfenc sfpose steady-test test lint run install install-layer install-units clean
 
 all: layer
 
@@ -37,10 +37,24 @@ build/test_present: layer/test_present.c
 
 sfenc: build/sfenc
 
-build/sfenc: native/sfenc.c
+build/sfenc: native/sfenc.c native/steady.h native/sfpose.h
 	@mkdir -p build
 	$(CC) -O3 -Wall -Wextra $(SFENC_ARCH) -o $@ $< -lm -lpthread
 	@echo "built $@"
+
+# tells sfenc where the headset looks; finds OpenVR at run time, so it builds anywhere
+sfpose: build/sfpose
+
+build/sfpose: native/sfpose.c native/sfpose.h
+	@mkdir -p build
+	$(CC) -O2 -Wall -Wextra -o $@ $< -lm -ldl
+	@echo "built $@"
+
+steady-test: build/test_steady
+
+build/test_steady: native/test_steady.c native/steady.h native/sfpose.h
+	@mkdir -p build
+	$(CC) -O2 -Wall -Wextra -o $@ $< -lm
 
 # Vulkan headers missing? SteamOS and most distros ship them; otherwise:
 #   git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers /tmp/vkh
@@ -71,9 +85,9 @@ install-layer: layer
 	install -m 644 $(MANIFEST) $(PREFIX)/layer/vrcap_layer.json
 	@echo "layer installed to $(PREFIX)/layer — see docs/install.md to register it"
 
-install-units: $(if $(filter Linux,$(shell uname -s)),sfenc,)
+install-units: $(if $(filter Linux,$(shell uname -s)),sfenc sfpose,)
 	install -d $(PREFIX)/bin $(PREFIX)/config $(PREFIX)/server/web $(PREFIX)/systemd
-	if [ -f build/sfenc ]; then install -m 755 build/sfenc $(PREFIX)/bin/sfenc; fi
+	for tool in sfenc sfpose; do if [ -f build/$$tool ]; then install -m 755 build/$$tool $(PREFIX)/bin/$$tool; fi; done
 	install -m 755 server/streamframe.py $(PREFIX)/server/streamframe.py
 	install -m 644 server/settings.py $(PREFIX)/server/settings.py
 	install -m 644 server/gaze.py $(PREFIX)/server/gaze.py
@@ -82,6 +96,7 @@ install-units: $(if $(filter Linux,$(shell uname -s)),sfenc,)
 	install -m 644 server/network.py $(PREFIX)/server/network.py
 	install -m 644 server/quality.py $(PREFIX)/server/quality.py
 	install -m 644 server/view.py $(PREFIX)/server/view.py
+	install -m 644 server/headpose.py $(PREFIX)/server/headpose.py
 	install -m 644 server/capture_request.py $(PREFIX)/server/capture_request.py
 	install -m 644 server/rtsp_push.py $(PREFIX)/server/rtsp_push.py
 	install -m 644 server/vrstreamd.py $(PREFIX)/server/vrstreamd.py   # alias for existing units
