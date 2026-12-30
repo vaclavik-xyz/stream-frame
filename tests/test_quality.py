@@ -344,3 +344,32 @@ def test_more_than_we_send_is_the_tail_of_what_we_sent():
         b.now += 1
         b.q.report("a", {"loss": 0.9, "kbps": 1.5 * low / 1000}, sending=low)
     assert b.q.bitrate(10_000_000) == low
+
+
+def test_one_hiccup_on_the_way_up_is_still_a_hiccup():
+    link = Link(50_000_000, wanted=8_000_000, hiccup_every=12)
+    assert link.run(900) == (1080, 60) and link.changes == 0
+
+
+def test_old_trouble_is_forgotten_after_a_while_at_the_top():
+    link = Link(3_300_000)
+    link.run(200)
+    link.capacity = 50_000_000
+    link.run(600)
+    assert link.q.bitrate(link.wanted) == link.wanted and link.q._wall is None
+    link.hiccup_every = 1000                                   # one, now
+    link.now = 100.0 + 1000 * int(link.now / 1000 + 1)
+    link.run(20)
+    assert link.q.bitrate(link.wanted) == link.wanted
+
+
+def test_losses_without_a_cut_before_them_are_no_aftermath():
+    b = Bench()
+    for _ in range(4):
+        b.now += 1
+        b.q.report("a", {"loss": 0.2, "kbps": 15_000}, sending=10_000_000)
+    assert b.q.bitrate(10_000_000) < 7_000_000
+    for _ in range(40):                                        # nor does one last for ever
+        b.now += 1
+        b.q.report("a", {"loss": 0.2, "kbps": 15_000}, sending=b.q.bitrate(10_000_000))
+    assert b.q.bitrate(10_000_000) < 4_000_000

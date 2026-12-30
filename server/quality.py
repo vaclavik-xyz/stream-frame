@@ -22,6 +22,7 @@ STEP_UP = 5.0                      # seconds of good reports before each raise
 # Seconds before going past a level that failed. The first time it may have been a dropout; a link that fails
 # there again and again is that wide, and every try costs the viewer a freeze.
 RETRY_WALL = (15.0, 45.0, 90.0, 180.0, 300.0)
+AFTERMATH = 15.0                   # seconds after a cut in which resent packets may still fill the link
 SETTLED = 30.0                     # seconds everything has to go well before old trouble is forgotten
 AGAIN = 120.0                      # trouble this long after such a try still belongs to the same weak link
 PROVEN = 5.0                       # seconds without trouble that prove a bitrate. Too much for a link shows within
@@ -118,8 +119,8 @@ class Quality:
         # After too much was sent, lost packets are sent again, and lost again, for some ten seconds. More arrives then
         # than the encoder makes, or for a second nothing at all: neither good nor a new limit. Wait for the end of it.
         silent = "kbps" in report and arrived < 20_000 and self._number(report, "freezes") <= 0
-        aftermath = sending > 0 and (silent or (bad and arrived > 1.15 * sending))
         with self._lock:
+            aftermath = sending > 0 and (silent or (bad and arrived > 1.15 * sending and now - self._cut_at < AFTERMATH))
             if viewer not in self._seen and len(self._seen) >= 32:
                 return                               # nobody has that many screens
             self._seen[viewer] = (now, bad or aftermath)
@@ -240,7 +241,7 @@ class Quality:
         with self._lock:
             now = self._clock()
             # somebody who wants 1080 lines from 4 Mbit/s gets them, as long as the connection takes the 4
-            leave = [min(LEAVE * pixel_rate(s), 0.6 * wanted) for s in steps]
+            leave = [min(LEAVE * pixel_rate(s), 0.5 * wanted) for s in steps]
             enter = [min(ENTER * pixel_rate(s), wanted) for s in steps]
             fits = next((i for i, least in enumerate(leave) if rate >= least), len(steps) - 1)
             best = min(self._overloads, len(steps) - 1)
