@@ -115,11 +115,18 @@ class Quality:
         if self._number(report, "loss") > 0.1 and arrived > 0 and sending > 0:
             # that much went through, resent packets and all; aim well below, the queue has to empty too
             share = min(share, max(0.1, 0.6 * arrived / sending))
+        # After too much was sent, lost packets are sent again, and lost again, for some ten seconds. More arrives then
+        # than the encoder makes, or for a second nothing at all: neither good nor a new limit. Wait for the end of it.
+        silent = "kbps" in report and arrived < 20_000 and self._number(report, "freezes") <= 0
+        aftermath = sending > 0 and (silent or (bad and arrived > 1.15 * sending))
         with self._lock:
             if viewer not in self._seen and len(self._seen) >= 32:
                 return                               # nobody has that many screens
-            self._seen[viewer] = (now, bad)
+            self._seen[viewer] = (now, bad or aftermath)
             self._seen = {k: v for k, v in self._seen.items() if now - v[0] < FORGET_VIEWER}
+            if aftermath:
+                self._well_since = None
+                return
             self._in_a_row = {k: v for k, v in self._in_a_row.items() if k in self._seen}
             lossy = self._number(report, "loss") > 0.1
             row = self._in_a_row[viewer] = self._in_a_row.get(viewer, 0) + (2 if lossy else 1) if bad else 0
@@ -135,8 +142,9 @@ class Quality:
                 relapse = now - self._forgiven_at < RELAPSE or (risen and not known)
                 # a proven bitrate gets the benefit of the doubt twice: links do get weaker
                 lasting = for_long or (beyond and (known or lossy or risen)) or (relapse and self._relapses > 0)
-                carried = max(arrived / sending * self._factor, 0.0 if for_long else 1.1 * self._proven) \
-                    if share < 0.67 else None
+                # In a choked second a browser counts less than the link carries, so what went well before weighs
+                # more. When the link did get weaker, the cut takes that proof away and the next time shows it.
+                carried = max(arrived / sending * self._factor, 1.1 * self._proven) if share < 0.67 else None
                 self._cut(now, "weak connection", share if lasting else 0.67, lasting, relapse, carried)
             elif not any(b for _, b in self._seen.values()):
                 if self._well_since is None:

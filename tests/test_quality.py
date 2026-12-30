@@ -117,7 +117,10 @@ class Link:
     """A connection that carries `capacity`, seen the way the page reports it: once a second, with a round trip
     time that is measured only every third."""
 
-    def __init__(self, capacity, wanted=16_000_000, steps=STEPS, hiccup_every=0, dropout_every=0):
+    def __init__(self, capacity, wanted=16_000_000, steps=STEPS, hiccup_every=0, dropout_every=0, counted=1.0):
+        self.counted, self.first_loss = counted, 1.5
+        self.x264, self.sending = False, wanted
+        self.storms, self.storm_until = False, 0.0
         self.dropout_every, self.trouble = dropout_every, 0
         self.now, self.capacity, self.wanted, self.steps, self.hiccup_every = 100.0, capacity, wanted, steps, hiccup_every
         self.q = quality.Quality(lambda: self.now)
@@ -128,13 +131,22 @@ class Link:
             second = int(self.now) - 100
             self.now += 1
             rate = self.q.bitrate(self.wanted)
+            if self.x264 and 0.75 < rate / self.sending < 1.33:
+                rate = self.sending                      # it restarts for real changes only
+            self.sending = rate
             dropout = self.dropout_every and second % self.dropout_every == self.dropout_every // 2
             hiccup = self.hiccup_every and second % self.hiccup_every < 3
             self.trouble += rate > self.capacity
-            if dropout:
+            if self.storms and rate > self.capacity * self.first_loss:
+                self.storm_until = self.now + 12
+            if self.now < self.storm_until and rate < self.capacity:
+                # What was lost is sent again and lost again: every other second nothing gets through at all
+                report = {"loss": 0.9, "kbps": 0.78 * self.capacity / 1000} if second % 2 else {"loss": 0, "kbps": 0}
+            elif dropout:
                 report = {"loss": 0.6, "kbps": min(rate, self.capacity) * 0.4 / 1000}
-            elif rate > self.capacity * 1.5:
-                report = {"loss": 1 - self.capacity / rate, "kbps": self.capacity / 1000}
+            elif rate > self.capacity * self.first_loss:
+                # a choked browser counts about half of what the link carries; seen with a real one, December 2026
+                report = {"loss": 1 - self.capacity / rate, "kbps": self.capacity * self.counted / 1000}
             elif rate > self.capacity:
                 report = {"queue_ms": 400}
             else:
@@ -302,3 +314,33 @@ def test_a_higher_wish_is_not_proven_by_the_lower_one():
 
 def test_just_below_the_wish_is_tried_less_and_less_often_too():
     assert overruns(Link(15_400_000), 900) <= 40
+
+
+def test_the_aftermath_of_a_choke_is_not_another_one():
+    """Recorded with a real browser: for twelve seconds after too much was sent, resent packets fill the link. The
+    seconds in which nothing arrived counted as good ones and the losses as a new limit, 1.8 Mbit/s on a link of 3.3."""
+    link = Link(3_300_000, counted=0.75)
+    link.first_loss = 1.03                              # a short queue: too much is lost, not late
+    link.x264 = link.storms = True
+    settled = [(link.run(1), link.sending)[1] for _ in range(660)][60:]
+    assert sum(settled) / len(settled) > 2_100_000 and sum(rate > link.capacity for rate in settled) <= 8
+
+
+def test_nothing_at_all_is_not_a_good_report():
+    b = Bench()
+    b.run(4, BAD)
+    low = b.q.bitrate(10_000_000)
+    for _ in range(20):
+        b.now += 1
+        b.q.report("a", {"loss": 0, "kbps": 0}, sending=low)
+    assert b.q.bitrate(10_000_000) == low
+
+
+def test_more_than_we_send_is_the_tail_of_what_we_sent():
+    b = Bench()
+    b.run(4, BAD)
+    low = b.q.bitrate(10_000_000)
+    for _ in range(12):
+        b.now += 1
+        b.q.report("a", {"loss": 0.9, "kbps": 1.5 * low / 1000}, sending=low)
+    assert b.q.bitrate(10_000_000) == low
